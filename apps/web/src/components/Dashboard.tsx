@@ -2724,6 +2724,34 @@ ${dataRows}
                     </span>
                   )}
                 </button>
+                {mode === 'repository' && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setFilters((previous) => ({ ...previous, receivedOrder: 'newest' }))}
+                      title="Show the newest received invoices first; urgent invoices remain pinned above the queue"
+                      className="px-3 py-1.5 rounded-full text-xs font-medium transition-all inline-flex items-center gap-1.5"
+                      style={filters.receivedOrder === 'newest'
+                        ? { background: 'var(--accent-blue)', color: 'var(--text-inverse)' }
+                        : { background: 'color-mix(in srgb, var(--accent-blue) 10%, transparent)', color: 'var(--accent-blue)', border: '1px solid color-mix(in srgb, var(--accent-blue) 25%, transparent)' }}
+                    >
+                      <Clock className="h-3 w-3" strokeWidth={2} />
+                      Latest first
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFilters((previous) => ({ ...previous, receivedOrder: 'oldest' }))}
+                      title="Show the oldest received invoices first for FIFO processing"
+                      className="px-3 py-1.5 rounded-full text-xs font-medium transition-all inline-flex items-center gap-1.5"
+                      style={filters.receivedOrder === 'oldest' || !filters.receivedOrder
+                        ? { background: 'var(--accent-purple)', color: 'var(--text-inverse)' }
+                        : { background: 'var(--bg-elevated)', color: 'var(--text-secondary)' }}
+                    >
+                      <Clock className="h-3 w-3" strokeWidth={2} />
+                      Oldest first
+                    </button>
+                  </>
+                )}
               </div>
               {/* Primary filters — always visible */}
               <div className="flex flex-col md:flex-row items-start md:items-center gap-3">

@@ -686,6 +686,7 @@ export default function Dashboard({ mode = 'dashboard' }: { mode?: 'dashboard' |
     if (!focusQueueRequested || selectedInvoice || displayedInvoices.length === 0) return;
     setSelectedInvoice(displayedInvoices[0]);
     setDetailTab('overview');
+    setShowPdfModal(true);
     setFocusQueueRequested(false);
   }, [focusQueueRequested, mode, displayedInvoices, selectedInvoice]);
 
@@ -758,6 +759,11 @@ export default function Dashboard({ mode = 'dashboard' }: { mode?: 'dashboard' |
       if (target) {
         setDetailTab('overview');
         setSelectedInvoice(target);
+        // Open the source document immediately when a user is sent to a
+        // specific invoice from another workflow (exceptions, approvals, or
+        // dashboard KPI links). This removes the extra PDF click while the
+        // invoice details panel remains available beside it.
+        setShowPdfModal(true);
         if (editParam === '1') setPendingEditId(target.id);
         if (pdfParam === '1') setPendingPdfId(target.id);
         if (state?.returnReason) setReturnReasonNote(state.returnReason);
@@ -1055,6 +1061,15 @@ export default function Dashboard({ mode = 'dashboard' }: { mode?: 'dashboard' |
     setShowPdfModal(true);
   };
 
+  // Opening an invoice from the repository now starts the side-by-side PDF
+  // preview automatically. Users can close the preview and keep working in
+  // the detail panel without changing any approval or validation behavior.
+  const openInvoiceDetails = (invoice: MockInvoice) => {
+    setDetailTab('overview');
+    setSelectedInvoice(invoice);
+    setShowPdfModal(true);
+  };
+
   const handleReplacePdf = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file || !selectedInvoice) return;
@@ -1141,6 +1156,19 @@ export default function Dashboard({ mode = 'dashboard' }: { mode?: 'dashboard' |
       late_submission_source: (invoice as any).late_submission_source || '',
       date_range_start: invoice.date_range_start ? new Date(invoice.date_range_start).toISOString().split('T')[0] : '',
       date_range_end: invoice.date_range_end ? new Date(invoice.date_range_end).toISOString().split('T')[0] : '',
+    });
+    // Keep the edit form focused on the fields users most often correct. The
+    // remaining sections stay available but collapsed, which removes a long
+    // scroll on every invoice while preserving the existing field-level rules.
+    const canEditAll = user ? hasPermission(user.role, 'canEditInvoice') : false;
+    const canEditBank = user ? hasPermission(user.role, 'canEditBankDetails') : false;
+    setEditCollapsed({
+      'Basic Information': !canEditAll,
+      'Classification': true,
+      'PO & Material': !canEditAll,
+      'Financial Details': !canEditAll,
+      'Bank Details': canEditAll || !canEditBank,
+      'Shipping & Dates': true,
     });
     setShowEditModal(true);
   };
@@ -2492,6 +2520,7 @@ ${dataRows}
     if (nextInvoice) {
       setDetailTab('overview');
       setSelectedInvoice(nextInvoice);
+      setShowPdfModal(true);
     }
   };
 
@@ -2953,8 +2982,7 @@ ${dataRows}
                   navigate(`/repository?invoiceId=${encodeURIComponent(inv.id)}`);
                   return;
                 }
-                setDetailTab('overview');
-                setSelectedInvoice(inv);
+                openInvoiceDetails(inv);
               }}
               // Direct row actions are accounting-side only. Other roles keep the
               // classic buttons that open the detail panel, so this change never
@@ -3922,6 +3950,14 @@ ${dataRows}
                 {openingDocument ? 'Opening PDF...' : 'View Actual Invoice PDF'}
               </button>
 
+              {/* Low-frequency correction/integration tools stay grouped so
+                  the approval actions remain visible without scrolling. */}
+              {user && ['ACCOUNTING_ASSOCIATE', 'ACCOUNTING_SUPERVISOR', 'PURCHASING_COORDINATOR', 'IT_ADMIN', 'SUPERADMIN'].includes(user.role) && (
+                <details className="rounded-xl" style={{ border: '1px solid var(--border-color)', background: 'var(--bg-elevated)' }}>
+                  <summary className="cursor-pointer list-none px-4 py-3 text-sm font-medium" style={{ color: 'var(--text-secondary)' }}>
+                    More tools <span className="ml-1 text-xs" style={{ color: 'var(--text-muted)' }}>PDF and NextGen</span>
+                  </summary>
+                  <div className="space-y-3 px-3 pb-3">
               {/* Replace / Re-link PDF is a controlled correction action. */}
               {user && ['ACCOUNTING_ASSOCIATE', 'ACCOUNTING_SUPERVISOR', 'PURCHASING_COORDINATOR', 'IT_ADMIN'].includes(user.role) && (
                 <>
@@ -3943,6 +3979,9 @@ ${dataRows}
                   </button>
                 </>
               )}
+                  </div>
+                </details>
+              )}
 
               {/* Edit Invoice Button — shown if user can edit invoice OR edit bank details */}
               {user && (hasPermission(user.role, 'canEditInvoice') || hasPermission(user.role, 'canEditBankDetails')) && (
@@ -3958,6 +3997,12 @@ ${dataRows}
                 </button>
               )}
 
+              {user && ['PURCHASING_COORDINATOR', 'ACCOUNTING_SUPERVISOR', 'IT_ADMIN', 'SUPERADMIN'].includes(user.role) && (
+                <details className="rounded-xl" style={{ border: '1px solid var(--border-color)', background: 'var(--bg-elevated)' }}>
+                  <summary className="cursor-pointer list-none px-4 py-3 text-sm font-medium" style={{ color: 'var(--text-secondary)' }}>
+                    NextGen tools <span className="ml-1 text-xs" style={{ color: 'var(--text-muted)' }}>optional</span>
+                  </summary>
+                  <div className="space-y-3 px-3 pb-3">
               {/* Check NextGen Changes Button */}
               {selectedInvoice.mpo_number && user && ['PURCHASING_COORDINATOR', 'IT_ADMIN', 'SUPERADMIN'].includes(user.role) && (
                 <button
@@ -3981,6 +4026,9 @@ ${dataRows}
                   <Settings className="h-4 w-4 mr-2" strokeWidth={1.75} />
                   Manage NextGen Aliases
                 </button>
+              )}
+                  </div>
+                </details>
               )}
 
               {/* Validation Button */}
@@ -4189,6 +4237,14 @@ ${dataRows}
                 </button>
               )}
 
+              {/* Low-frequency administrative actions stay grouped at the
+                  bottom so normal validation/approval work stays compact. */}
+              {user && ['PURCHASING_COORDINATOR', 'PURCHASING_MANAGER', 'MLO_ACCOUNT_HOLDER', 'PLANNING_MANAGER', 'SR_MANAGER_GLOBAL_PRODUCTION', 'MS_POLLY', 'PRESIDENT', 'ACCOUNTING_ASSOCIATE', 'ACCOUNTING_SUPERVISOR', 'IT_ADMIN', 'SUPERADMIN', 'ADMIN'].includes(user.role) && (
+                <details className="rounded-xl" style={{ border: '1px solid var(--border-color)', background: 'var(--bg-elevated)' }}>
+                  <summary className="cursor-pointer list-none px-4 py-3 text-sm font-medium" style={{ color: 'var(--text-secondary)' }}>
+                    Administrative actions <span className="ml-1 text-xs" style={{ color: 'var(--text-muted)' }}>cancellation and duplicate cleanup</span>
+                  </summary>
+                  <div className="space-y-3 px-3 pb-3">
               {/* Cancellation preserves the source document, approvals and accounting history. */}
               {user && selectedInvoice.status !== InvoiceStatus.CANCELLED && ![InvoiceStatus.PAID, InvoiceStatus.PAYMENT_CONFIRMATION_SENT].includes(selectedInvoice.status as InvoiceStatus) &&
                 ['PURCHASING_COORDINATOR', 'PURCHASING_MANAGER', 'MLO_ACCOUNT_HOLDER', 'PLANNING_MANAGER', 'SR_MANAGER_GLOBAL_PRODUCTION', 'MS_POLLY', 'PRESIDENT', 'ACCOUNTING_ASSOCIATE', 'ACCOUNTING_SUPERVISOR', 'IT_ADMIN', 'SUPERADMIN', 'ADMIN'].includes(user.role) && (
@@ -4233,6 +4289,9 @@ ${dataRows}
                   <Trash2 className="h-3.5 w-3.5 mr-2" strokeWidth={1.75} /> Remove intake draft
                 </button>
               ))}
+                  </div>
+                </details>
+              )}
 
               {/* No actions available */}
               {!user?.role || (user.role === 'MS_POLLY') && (
@@ -5175,7 +5234,7 @@ ${dataRows}
                 <textarea value={editFormData.edit_reason || ''} onChange={(e) => handleEditChange('edit_reason', e.target.value)} rows={2} placeholder="Required for material or financial changes" className="w-full px-3 py-2 rounded-xl text-sm" style={{ background: 'var(--bg-elevated)', border: '1px solid var(--border-color)', color: 'var(--text-primary)' }} />
               </div>
 
-              <div className="mt-6 flex justify-end space-x-3">
+              <div className="sticky bottom-0 z-10 -mx-6 mt-6 flex justify-end space-x-3 border-t px-6 py-3" style={{ background: 'var(--bg-card)', borderColor: 'var(--border-color)' }}>
                 <button
                   onClick={() => setShowEditModal(false)}
                   className="px-4 py-2 transition-colors text-sm"

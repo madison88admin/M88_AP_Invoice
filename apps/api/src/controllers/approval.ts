@@ -86,7 +86,19 @@ export const getPendingApprovalsController = async (
   next: NextFunction
 ) => {
   try {
-    const approvals = await getPendingApprovals(req.user!.role);
+    const query = req.query as Record<string, string | undefined>;
+    const parsedLimit = Number(query.limit);
+    const parsedOffset = Number(query.offset);
+    const approvals = await getPendingApprovals(req.user!.role, {
+      limit: Number.isFinite(parsedLimit) ? parsedLimit : undefined,
+      offset: Number.isFinite(parsedOffset) ? parsedOffset : undefined,
+      search: query.search,
+      filter: ['all', 'urgent', 'returned', 'issues', 'due_soon'].includes(String(query.filter))
+        ? query.filter as 'all' | 'urgent' | 'returned' | 'issues' | 'due_soon'
+        : undefined,
+      sort: query.sort === 'newest' ? 'newest' : 'oldest',
+      withMeta: query.meta === '1' || query.meta === 'true',
+    });
     res.json(approvals);
   } catch (error) {
     next(error);

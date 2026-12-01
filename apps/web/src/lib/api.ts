@@ -176,7 +176,14 @@ export const invoiceApi = {
 };
 
 export const approvalApi = {
-  getPending: () => api.get('/api/approvals/pending'),
+  getPending: (params?: {
+    limit?: number;
+    offset?: number;
+    search?: string;
+    filter?: 'all' | 'urgent' | 'returned' | 'issues' | 'due_soon';
+    sort?: 'oldest' | 'newest';
+    meta?: boolean;
+  }) => api.get('/api/approvals/pending', { params: { ...params, meta: params?.meta ? '1' : undefined } }),
 };
 
 export const paymentApi = {

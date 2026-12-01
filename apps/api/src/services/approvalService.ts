@@ -1559,7 +1559,17 @@ export function hasCurrentRevisionPendingSignature(invoice: any, signatoryRoles:
  * Only returns invoices where it's actually this role's turn to approve
  * Also filters by tier threshold so roles only see invoices in their tier
  */
-export async function getPendingApprovals(userRole: string) {
+export async function getPendingApprovals(
+  userRole: string,
+  options: {
+    limit?: number;
+    offset?: number;
+    search?: string;
+    filter?: 'all' | 'urgent' | 'returned' | 'issues' | 'due_soon';
+    sort?: 'oldest' | 'newest';
+    withMeta?: boolean;
+  } = {}
+) {
   const signatoryRoles = mapUserRoleToSignatoryRoles(userRole);
   if (signatoryRoles.length === 0) {
     return [];
@@ -1607,6 +1617,8 @@ export async function getPendingApprovals(userRole: string) {
     include: {
       vendor: true,
       signatures: { orderBy: { created_at: 'asc' } },
+      exceptions: true,
+      audit_logs: { orderBy: { created_at: 'desc' }, take: 20 },
     },
     orderBy: [
       { invoice_received_date: 'asc' },
@@ -1615,9 +1627,59 @@ export async function getPendingApprovals(userRole: string) {
     ],
   });
 
-  return pendingApprovals
+  const search = String(options.search || '').trim().toLowerCase();
+  const now = Date.now();
+  const dueSoonCutoff = now + (7 * 24 * 60 * 60 * 1000);
+  const filteredApprovals = pendingApprovals
     .filter(invoice => hasCurrentRevisionPendingSignature(invoice, signatoryRoles))
-    .slice(0, 10);
+    .filter((invoice: any) => {
+      if (search) {
+        const haystack = [
+          invoice.invoice_number,
+          invoice.vendor_name_raw,
+          invoice.vendor?.name,
+          invoice.customer_po_number,
+          invoice.mpo_number,
+        ].filter(Boolean).join(' ').toLowerCase();
+        if (!haystack.includes(search)) return false;
+      }
+      switch (options.filter) {
+        case 'urgent':
+          return Boolean(invoice.is_urgent || invoice.priority_flag);
+        case 'returned':
+          return String(invoice.status || '').includes('RETURNED') || (invoice.audit_logs || []).some((log: any) => String(log.action || '').toUpperCase().includes('RETURN'));
+        case 'issues':
+          return (invoice.exceptions || []).some((exception: any) => ['OPEN', 'PENDING'].includes(String(exception.status).toUpperCase()));
+        case 'due_soon': {
+          const dueTime = invoice.due_date ? new Date(invoice.due_date).getTime() : Number.NaN;
+          return Number.isFinite(dueTime) && dueTime <= dueSoonCutoff;
+        }
+        default:
+          return true;
+      }
+    })
+    .sort((a: any, b: any) => {
+      const stageTimestamp = (invoice: any) => {
+        if (userRole === 'PURCHASING_MANAGER') {
+          const coordinatorSignature = (invoice.signatures || []).find((signature: any) => signature.signatory_role === SignatoryRole.COORDINATOR && signature.signed_at);
+          if (coordinatorSignature?.signed_at) return new Date(coordinatorSignature.signed_at).getTime();
+        }
+        const rawDate = invoice.source_received_at || invoice.invoice_received_date || invoice.created_at || invoice.invoice_date;
+        const parsed = rawDate ? new Date(rawDate).getTime() : 0;
+        return Number.isFinite(parsed) ? parsed : 0;
+      };
+      const comparison = stageTimestamp(a) - stageTimestamp(b);
+      return options.sort === 'newest' ? -comparison : comparison;
+    });
+
+  const total = filteredApprovals.length;
+  const limit = Math.min(Math.max(Number(options.limit || 10), 1), 100);
+  const offset = Math.max(Number(options.offset || 0), 0);
+  const items = filteredApprovals.slice(offset, offset + limit);
+  if (options.withMeta) {
+    return { items, total, offset, limit, hasMore: offset + items.length < total };
+  }
+  return items;
 }
 
 /**

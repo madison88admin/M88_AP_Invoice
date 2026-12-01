@@ -123,7 +123,7 @@ const apiVendorToMock = (vendor: any): MockVendor => ({
   is_active: vendor.is_active ?? true,
 });
 
-const apiInvoiceToMock = (invoice: any): MockInvoice => {
+export const apiInvoiceToMock = (invoice: any): MockInvoice => {
   const vendor = invoice.vendor || {};
   const ocrRaw = invoice.ocr_raw_data && typeof invoice.ocr_raw_data === 'object' ? invoice.ocr_raw_data : {};
   const documentClassification = invoice.document_classification || ocrRaw.document_classification;

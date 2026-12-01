@@ -1,10 +1,10 @@
 import { useState, useEffect, useRef } from 'react';
-import { useMockData } from '../contexts/MockDataContext';
+import { apiInvoiceToMock, useMockData } from '../contexts/MockDataContext';
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../contexts/ToastContext';
-import { CheckCircle, XCircle, Clock, ArrowLeft, Loader2, ExternalLink, FileText, Upload, X, Search, RotateCcw, PanelRightOpen, PanelRightClose } from 'lucide-react';
+import { CheckCircle, XCircle, Clock, Loader2, FileText, Upload, X, Search, RotateCcw, PanelRightOpen, PanelRightClose } from 'lucide-react';
 import { MockInvoice } from '../lib/mockData';
-import { invoiceApi } from '../lib/api';
+import { approvalApi, invoiceApi } from '../lib/api';
 import { Skeleton } from './ui/Skeleton';
 import {
   orderedSignatures,
@@ -157,6 +157,49 @@ function formatQuickViewValue(invoice: MockInvoice, field: QuickViewField): stri
   return String(value).replace(/_/g, ' ');
 }
 
+type ApprovalActionBarProps = {
+  approving: boolean;
+  canReturn: boolean;
+  canReject: boolean;
+  onReturn: () => void;
+  onReject: () => void;
+  onApprove: () => void;
+  onApproveAndNext: () => void;
+};
+
+function ApprovalActionBar({
+  approving,
+  canReturn,
+  canReject,
+  onReturn,
+  onReject,
+  onApprove,
+  onApproveAndNext,
+}: ApprovalActionBarProps) {
+  return (
+    <div className="flex flex-wrap items-center justify-end gap-2">
+      {canReturn && (
+        <button type="button" onClick={onReturn} className="inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold" style={{ background: 'color-mix(in srgb, var(--accent-amber) 12%, transparent)', color: 'var(--accent-amber)', border: '1px solid color-mix(in srgb, var(--accent-amber) 28%, transparent)' }}>
+          <RotateCcw className="h-4 w-4" /> Return
+        </button>
+      )}
+      {canReject && (
+        <button type="button" onClick={onReject} disabled={approving} className="inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold disabled:cursor-not-allowed disabled:opacity-50" style={{ background: 'color-mix(in srgb, var(--accent-red) 10%, transparent)', color: 'var(--accent-red)', border: '1px solid color-mix(in srgb, var(--accent-red) 24%, transparent)' }}>
+          <XCircle className="h-4 w-4" /> Reject
+        </button>
+      )}
+      <button type="button" onClick={onApprove} disabled={approving} className="inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold disabled:cursor-not-allowed disabled:opacity-50" style={{ background: 'var(--accent-lime)', color: 'var(--bg-base)' }}>
+        {approving ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle className="h-4 w-4" />}
+        {approving ? 'Approving…' : 'Approve'}
+      </button>
+      <button type="button" onClick={onApproveAndNext} disabled={approving} className="inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold disabled:cursor-not-allowed disabled:opacity-50" style={{ background: 'var(--accent-purple)', color: 'var(--text-inverse)' }}>
+        {approving ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle className="h-4 w-4" />}
+        {approving ? 'Approving…' : 'Approve & next'}
+      </button>
+    </div>
+  );
+}
+
 export default function ApprovalInbox() {
   const { invoices, approveInvoice, rejectInvoice } = useMockData();
   const { user } = useAuth();
@@ -170,7 +213,6 @@ export default function ApprovalInbox() {
   const [openingDocument, setOpeningDocument] = useState(false);
   const [pdfPreviewUrl, setPdfPreviewUrl] = useState<string | null>(null);
   const [pdfPreviewError, setPdfPreviewError] = useState<string | null>(null);
-  const [showInvoicePreview, setShowInvoicePreview] = useState(false);
   const [showPdfModal, setShowPdfModal] = useState(false);
   const [showSystemInvoiceSideBySide, setShowSystemInvoiceSideBySide] = useState(false);
   const [rejectReason, setRejectReason] = useState('');
@@ -179,7 +221,13 @@ export default function ApprovalInbox() {
   const [showReturnModal, setShowReturnModal] = useState(false);
   const [returning, setReturning] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
-  const [approvalFilter, setApprovalFilter] = useState<'all' | 'urgent' | 'returned' | 'issues'>('all');
+  const [approvalFilter, setApprovalFilter] = useState<'all' | 'urgent' | 'returned' | 'issues' | 'due_soon'>('all');
+  const [approvalOrder, setApprovalOrder] = useState<'oldest' | 'newest'>('oldest');
+  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
+  const [serverQueue, setServerQueue] = useState<MockInvoice[] | null>(null);
+  const [serverQueueTotal, setServerQueueTotal] = useState<number | null>(null);
+  const [serverQueueLoading, setServerQueueLoading] = useState(false);
+  const [queueRefreshToken, setQueueRefreshToken] = useState(0);
   
   // Pagination state
   const [currentPage, setCurrentPage] = useState(1);
@@ -198,10 +246,13 @@ export default function ApprovalInbox() {
     const matchesSearch = !query || [invoice.invoice_number, invoice.vendor_name, invoice.brand, invoice.po_number, invoice.mpo_number]
       .filter(Boolean).join(' ').toLowerCase().includes(query);
     const exceptionText = (invoice.exceptions || []).map((exception: any) => `${exception.code || ''} ${exception.message || ''}`).join(' ').toLowerCase();
+    const dueTime = invoice.due_date ? new Date(invoice.due_date).getTime() : Number.NaN;
+    const dueSoon = Number.isFinite(dueTime) && dueTime <= Date.now() + (7 * 24 * 60 * 60 * 1000);
     const matchesFilter = approvalFilter === 'all'
       || (approvalFilter === 'urgent' && Boolean(invoice.is_urgent || invoice.priority_flag))
       || (approvalFilter === 'returned' && (String(invoice.status).includes('RETURNED') || exceptionText.includes('return')))
-      || (approvalFilter === 'issues' && (invoice.exceptions || []).some((exception: any) => ['OPEN', 'PENDING'].includes(String(exception.status).toUpperCase())));
+      || (approvalFilter === 'issues' && (invoice.exceptions || []).some((exception: any) => ['OPEN', 'PENDING'].includes(String(exception.status).toUpperCase())))
+      || (approvalFilter === 'due_soon' && dueSoon);
     return matchesSearch && matchesFilter;
   });
 
@@ -220,14 +271,60 @@ export default function ApprovalInbox() {
 
 
   // Pagination logic
-  const totalPages = Math.max(1, Math.ceil(filteredPendingApprovals.length / itemsPerPage));
+  const orderedPendingApprovals = [...filteredPendingApprovals].sort((a, b) => {
+    const receivedAt = (invoice: MockInvoice) => {
+      const managerSubmission = user?.role === 'PURCHASING_MANAGER' ? getCoordinatorSubmissionDate(invoice) : undefined;
+      const rawDate = managerSubmission || invoice.source_received_at || invoice.invoice_received_date || invoice.created_at || invoice.invoice_date;
+      const parsedDate = rawDate ? new Date(rawDate).getTime() : 0;
+      return Number.isFinite(parsedDate) ? parsedDate : 0;
+    };
+    const aTime = receivedAt(a);
+    const bTime = receivedAt(b);
+    return approvalOrder === 'newest' ? bTime - aTime : aTime - bTime;
+  });
+  const totalPages = Math.max(1, Math.ceil((serverQueueTotal ?? orderedPendingApprovals.length) / itemsPerPage));
   const startIndex = (currentPage - 1) * itemsPerPage;
   const endIndex = startIndex + itemsPerPage;
-  const displayedInvoices = filteredPendingApprovals.slice(startIndex, endIndex);
+  const displayedInvoices = serverQueue ?? orderedPendingApprovals.slice(startIndex, endIndex);
 
   useEffect(() => {
     setCurrentPage(1);
-  }, [searchQuery, approvalFilter]);
+  }, [searchQuery, approvalFilter, approvalOrder]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedSearchQuery(searchQuery), 250);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
+
+  // Keep the approval inbox server-driven so large queues do not require the
+  // browser to download and filter every invoice before showing page one.
+  useEffect(() => {
+    if (!user || !['PURCHASING_COORDINATOR', 'PURCHASING_MANAGER'].includes(user.role)) return;
+    let cancelled = false;
+    setServerQueueLoading(true);
+    void approvalApi.getPending({
+      limit: itemsPerPage,
+      offset: (currentPage - 1) * itemsPerPage,
+      search: debouncedSearchQuery.trim() || undefined,
+      filter: approvalFilter,
+      sort: approvalOrder,
+      meta: true,
+    }).then((response) => {
+      if (cancelled) return;
+      const payload = response.data || {};
+      const items = Array.isArray(payload.items) ? payload.items : Array.isArray(payload) ? payload : [];
+      setServerQueue(items.map(apiInvoiceToMock));
+      setServerQueueTotal(typeof payload.total === 'number' ? payload.total : items.length);
+    }).catch(() => {
+      if (!cancelled) {
+        setServerQueue(null);
+        setServerQueueTotal(null);
+      }
+    }).finally(() => {
+      if (!cancelled) setServerQueueLoading(false);
+    });
+    return () => { cancelled = true; };
+  }, [user?.role, currentPage, debouncedSearchQuery, approvalFilter, approvalOrder, queueRefreshToken]);
 
   useEffect(() => {
     if (!showPdfModal || !selectedInvoice) {
@@ -266,7 +363,37 @@ export default function ApprovalInbox() {
       await approveInvoice(selectedInvoice.id, user.name);
       showToast('Invoice approved successfully', 'success');
       setSelectedInvoice(null);
-      setShowInvoicePreview(false);
+      setShowPdfModal(false);
+      setShowSystemInvoiceSideBySide(false);
+      setQueueRefreshToken((value) => value + 1);
+    } catch (error: any) {
+      console.error('Failed to approve invoice:', error);
+      const msg = error?.response?.data?.error?.message || error?.response?.data?.message || 'Failed to approve invoice';
+      showToast(msg, 'error');
+    } finally {
+      setApproving(false);
+    }
+  };
+
+  const handleApproveAndNext = async () => {
+    if (!selectedInvoice || !user) return;
+    const currentIndex = orderedPendingApprovals.findIndex((invoice) => invoice.id === selectedInvoice.id);
+    const nextInvoice = currentIndex >= 0 ? orderedPendingApprovals[currentIndex + 1] : undefined;
+    try {
+      setApproving(true);
+      await approveInvoice(selectedInvoice.id, user.name);
+      showToast('Invoice approved successfully', 'success');
+      if (nextInvoice) {
+        setSelectedInvoice(nextInvoice);
+        setShowSystemInvoiceSideBySide(true);
+        setShowPdfModal(true);
+        setQueueRefreshToken((value) => value + 1);
+      } else {
+        setSelectedInvoice(null);
+        setShowPdfModal(false);
+        setShowSystemInvoiceSideBySide(false);
+        setQueueRefreshToken((value) => value + 1);
+      }
     } catch (error: any) {
       console.error('Failed to approve invoice:', error);
       const msg = error?.response?.data?.error?.message || error?.response?.data?.message || 'Failed to approve invoice';
@@ -284,8 +411,10 @@ export default function ApprovalInbox() {
       await rejectInvoice(selectedInvoice.id, rejectReason);
       showToast('Invoice rejected successfully', 'success');
       setSelectedInvoice(null);
-      setShowInvoicePreview(false);
+      setShowPdfModal(false);
+      setShowSystemInvoiceSideBySide(false);
       setShowRejectModal(false);
+      setQueueRefreshToken((value) => value + 1);
       setRejectReason('');
     } catch (error: any) {
       console.error('Failed to reject invoice:', error);
@@ -296,13 +425,25 @@ export default function ApprovalInbox() {
     }
   };
 
-  const openInvoicePdf = (invoice: MockInvoice) => {
+  const openInvoicePdf = (invoice: MockInvoice, sideBySide = false) => {
     setSelectedInvoice(invoice);
-    setShowSystemInvoiceSideBySide(false);
+    setShowSystemInvoiceSideBySide(sideBySide);
     setShowPdfModal(true);
   };
 
-  const handleViewDocument = () => { if (selectedInvoice) openInvoicePdf(selectedInvoice); };
+  const openInvoiceReview = (invoice: MockInvoice) => {
+    setSelectedInvoice(invoice);
+    setShowSystemInvoiceSideBySide(true);
+    setShowPdfModal(true);
+  };
+
+  const handleViewDocument = () => { if (selectedInvoice) openInvoicePdf(selectedInvoice, true); };
+
+  const openReturnModal = () => {
+    setShowPdfModal(false);
+    setShowSystemInvoiceSideBySide(false);
+    setShowReturnModal(true);
+  };
 
   const handleReturn = async () => {
     if (!selectedInvoice || !returnReason.trim() || !user) return;
@@ -311,35 +452,17 @@ export default function ApprovalInbox() {
       await invoiceApi.returnForCorrection(selectedInvoice.id, returnReason.trim(), 'PURCHASING_COORDINATOR');
       showToast('Invoice returned for correction', 'success');
       setShowReturnModal(false);
-      setShowInvoicePreview(false);
+      setShowPdfModal(false);
+      setShowSystemInvoiceSideBySide(false);
       setSelectedInvoice(null);
       setReturnReason('');
+      setQueueRefreshToken((value) => value + 1);
     } catch (error: any) {
       showToast(error?.response?.data?.message || 'Failed to return invoice', 'error');
     } finally {
       setReturning(false);
     }
   };
-
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement;
-      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || !selectedInvoice) return;
-      if (event.key.toLowerCase() === 'a') { event.preventDefault(); void handleApprove(); }
-      if (event.key.toLowerCase() === 'r') { event.preventDefault(); setShowReturnModal(true); }
-      if (event.key.toLowerCase() === 'n' || event.key.toLowerCase() === 'p') {
-        event.preventDefault();
-        const index = filteredPendingApprovals.findIndex((invoice) => invoice.id === selectedInvoice.id);
-        const nextIndex = event.key.toLowerCase() === 'n' ? index + 1 : index - 1;
-        const next = filteredPendingApprovals[nextIndex];
-        if (next) { setSelectedInvoice(next); setShowInvoicePreview(true); }
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedInvoice, filteredPendingApprovals, handleApprove]);
-
-  const closeInvoicePreview = () => setShowInvoicePreview(false);
 
   const handleReplacePdf = async (file: File) => {
     if (!selectedInvoice) return;
@@ -372,6 +495,9 @@ export default function ApprovalInbox() {
     return `${approved}/${total} approved`;
   };
 
+  const canReturn = user?.role === 'PURCHASING_MANAGER';
+  const canReject = user?.role === 'PURCHASING_COORDINATOR' || user?.role === 'PURCHASING_MANAGER';
+
   return (
     <div>
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -382,7 +508,7 @@ export default function ApprovalInbox() {
                   <h2 className="text-lg font-semibold" style={{ color: 'var(--text-primary)' }}>
                     Pending Approvals
                   </h2>
-                  <span className="text-xs" style={{ color: 'var(--text-muted)' }}>{filteredPendingApprovals.length} of {pendingApprovals.length} items</span>
+                  <span className="text-xs" style={{ color: 'var(--text-muted)' }}>{serverQueueTotal ?? filteredPendingApprovals.length} pending items</span>
                 </div>
                 <div className="flex flex-col gap-2 px-4 py-3 sm:flex-row" style={{ borderBottom: '1px solid var(--border-subtle)' }}>
                   <div className="relative flex-1">
@@ -395,14 +521,21 @@ export default function ApprovalInbox() {
                       style={{ background: 'var(--input-bg)', border: '1px solid var(--input-border)', color: 'var(--text-primary)' }}
                     />
                   </div>
-                  <select value={approvalFilter} onChange={(event) => setApprovalFilter(event.target.value as typeof approvalFilter)} className="rounded-xl px-3 py-2 text-sm focus:outline-none" style={{ background: 'var(--input-bg)', border: '1px solid var(--input-border)', color: 'var(--text-primary)' }}>
-                    <option value="all">All pending</option>
-                    <option value="urgent">Urgent</option>
-                    <option value="returned">Returned</option>
-                    <option value="issues">With issues</option>
-                  </select>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select value={approvalFilter} onChange={(event) => setApprovalFilter(event.target.value as typeof approvalFilter)} className="rounded-xl px-3 py-2 text-sm focus:outline-none" style={{ background: 'var(--input-bg)', border: '1px solid var(--input-border)', color: 'var(--text-primary)' }}>
+                      <option value="all">All pending</option>
+                      <option value="urgent">Urgent</option>
+                      <option value="returned">Returned</option>
+                      <option value="issues">With issues</option>
+                      <option value="due_soon">Due within 7 days</option>
+                    </select>
+                    <div className="flex items-center gap-1 rounded-xl p-1" style={{ background: 'var(--bg-elevated)', border: '1px solid var(--border-color)' }}>
+                      <button type="button" onClick={() => setApprovalOrder('newest')} className="rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors" style={{ background: approvalOrder === 'newest' ? 'var(--accent-blue)' : 'transparent', color: approvalOrder === 'newest' ? 'var(--text-inverse)' : 'var(--text-muted)' }} title="Show the most recently submitted approvals first">Latest first</button>
+                      <button type="button" onClick={() => setApprovalOrder('oldest')} className="rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors" style={{ background: approvalOrder === 'oldest' ? 'var(--accent-purple)' : 'transparent', color: approvalOrder === 'oldest' ? 'var(--text-inverse)' : 'var(--text-muted)' }} title="Show the oldest submitted approvals first">Oldest first</button>
+                    </div>
+                  </div>
                 </div>
-                {loading ? (
+                {loading || serverQueueLoading ? (
                   <div className="px-4 md:px-6 py-4 space-y-4">
                     {[...Array(3)].map((_, i) => (
                       <div key={i} className="flex items-center gap-4 p-4 rounded-xl" style={{ background: 'var(--bg-elevated)' }}>
@@ -415,7 +548,7 @@ export default function ApprovalInbox() {
                       </div>
                     ))}
                   </div>
-                ) : filteredPendingApprovals.length === 0 ? (
+                ) : displayedInvoices.length === 0 ? (
                   <div className="px-6 py-12 text-center">
                     <div className="inline-flex p-4 rounded-2xl mb-3" style={{ background: 'var(--bg-elevated)', border: '1px solid var(--border-color)' }}>
                       <CheckCircle className="h-8 w-8" style={{ color: 'var(--text-subtle)' }} strokeWidth={1.75} />
@@ -428,7 +561,7 @@ export default function ApprovalInbox() {
                       {displayedInvoices.map((invoice, idx) => (
                       <div
                         key={invoice.id}
-                        onClick={() => { setSelectedInvoice(invoice); setShowInvoicePreview(true); }}
+                        onClick={() => openInvoiceReview(invoice)}
                         className="px-4 md:px-6 py-4 cursor-pointer transition-colors"
                         style={{
                           borderTop: idx > 0 ? '1px solid var(--border-subtle)' : 'none',
@@ -565,18 +698,8 @@ export default function ApprovalInbox() {
                       </div>
                     )}
 
-                    <button
-                      type="button"
-                      onClick={() => setShowInvoicePreview(true)}
-                      className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border transition-all text-sm font-semibold"
-                      style={{ borderColor: 'var(--border-color)', color: 'var(--text-primary)', background: 'var(--bg-card-hover)' }}
-                    >
-                      <FileText className="h-4 w-4" />
-                      View invoice details
-                    </button>
-
                     <button type="button" onClick={handleViewDocument} className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border transition-all text-sm font-semibold" style={{ borderColor: 'var(--border-color)', color: 'var(--accent-blue)', background: 'var(--bg-elevated)' }}>
-                      <FileText className="h-4 w-4" /> View Actual Invoice in panel
+                      <FileText className="h-4 w-4" /> Open review workspace
                     </button>
 
                     {user && ['ACCOUNTING_ASSOCIATE', 'ACCOUNTING_SUPERVISOR', 'PURCHASING_COORDINATOR', 'IT_ADMIN'].includes(user.role) && (
@@ -644,31 +767,6 @@ export default function ApprovalInbox() {
                       </div>
                     )}
 
-                    {/* Action Buttons */}
-                    <div className="sticky bottom-0 z-10 -mx-1 mt-4 space-y-2 border-t p-3" style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-card)' }}>
-                      <button
-                        onClick={handleApprove}
-                        disabled={approving}
-                        className="w-full flex items-center justify-center px-4 py-2.5 rounded-xl transition-all font-semibold text-sm"
-                        style={approving
-                          ? { background: 'var(--bg-card-hover)', color: 'var(--text-muted)', cursor: 'not-allowed' }
-                          : { background: 'var(--accent-lime)', color: 'var(--bg-base)', boxShadow: '0 0 16px var(--accent-lime-glow)' }
-                        }
-                        onMouseEnter={(e) => { if (!approving) e.currentTarget.style.background = 'var(--accent-lime-hover)'; }}
-                        onMouseLeave={(e) => { if (!approving) e.currentTarget.style.background = 'var(--accent-lime)'; }}
-                      >
-                        <CheckCircle className="h-4 w-4 mr-2" strokeWidth={1.75} />
-                        {approving ? 'Approving...' : 'Approve'}
-                      </button>
-                      <button
-                        onClick={() => setShowReturnModal(true)}
-                        disabled={returning}
-                        className="w-full flex items-center justify-center px-4 py-2.5 rounded-xl transition-all font-medium text-sm disabled:opacity-50 disabled:cursor-not-allowed"
-                        style={{ background: 'color-mix(in srgb, var(--accent-amber) 10%, transparent)', color: 'var(--accent-amber)', border: '1px solid color-mix(in srgb, var(--accent-amber) 20%, transparent)' }}
-                      >
-                        <RotateCcw className="h-4 w-4 mr-2" /> Return for correction
-                      </button>
-                    </div>
                   </div>
                 </div>
               </div>
@@ -677,127 +775,6 @@ export default function ApprovalInbox() {
 
       {/* Quick view for managers: keep approval context visible without sending
           them to the repository and making them click through another page. */}
-      {showInvoicePreview && selectedInvoice && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="invoice-preview-title"
-          onMouseDown={(event) => { if (event.target === event.currentTarget) closeInvoicePreview(); }}
-        >
-          <div className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl" style={{ background: 'var(--bg-card)', border: '1px solid var(--border-color)', boxShadow: '0 24px 80px rgba(0,0,0,0.3)' }}>
-            <div className="flex items-center justify-between px-6 py-4" style={{ borderBottom: '1px solid var(--border-color)' }}>
-              <div>
-                <h3 id="invoice-preview-title" className="text-lg font-semibold" style={{ color: 'var(--text-primary)' }}>Invoice quick view</h3>
-                <p className="mt-0.5 text-xs" style={{ color: 'var(--text-muted)' }}>Review the extracted invoice details without leaving Approvals. Shortcuts: A approve · R return · N/P next/previous.</p>
-              </div>
-              <button type="button" onClick={closeInvoicePreview} aria-label="Close invoice preview" className="rounded-lg p-2 transition-colors" style={{ color: 'var(--text-muted)' }}>
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-
-            <div className="overflow-y-auto p-6">
-              <button type="button" onClick={handleViewDocument} className="mb-5 flex w-full items-center justify-between rounded-xl p-4 text-left" style={{ background: 'color-mix(in srgb, var(--accent-blue) 9%, transparent)', border: '1px solid color-mix(in srgb, var(--accent-blue) 24%, transparent)' }}>
-                <span><span className="block text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>Actual invoice PDF</span><span className="mt-1 block text-xs" style={{ color: 'var(--text-muted)' }}>Open the document in a separate preview modal.</span></span>
-                <FileText className="h-5 w-5" style={{ color: 'var(--accent-blue)' }} />
-              </button>
-              <div className="space-y-4">
-                {QUICK_VIEW_SECTIONS.map((section) => (
-                  <section key={section.title} className="overflow-hidden rounded-xl" style={{ border: '1px solid var(--border-color)' }}>
-                    <div className="px-4 py-3" style={{ background: 'var(--bg-elevated)', borderBottom: '1px solid var(--border-subtle)' }}>
-                      <h4 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>{section.title}</h4>
-                    </div>
-                    <div className="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2">
-                      {section.fields.map((field) => (
-                        <div key={field.field} className="rounded-lg p-3" style={{ background: 'var(--bg-card)', border: '1px solid var(--border-subtle)' }}>
-                          <p className="text-[11px] uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>{field.label}</p>
-                          <p className="mt-1 break-words text-sm font-medium" style={{ color: 'var(--text-primary)' }}>
-                            {formatQuickViewValue(selectedInvoice, field)}
-                          </p>
-                        </div>
-                      ))}
-                    </div>
-                  </section>
-                ))}
-              </div>
-
-              {Array.isArray(selectedInvoice.ocr_raw_data?.extraction?.line_items) && selectedInvoice.ocr_raw_data.extraction.line_items.length > 0 && (
-                <section className="mt-4 overflow-hidden rounded-xl" style={{ border: '1px solid var(--border-color)' }}>
-                  <div className="px-4 py-3" style={{ background: 'var(--bg-elevated)', borderBottom: '1px solid var(--border-subtle)' }}>
-                    <h4 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
-                      Extracted Line Items ({selectedInvoice.ocr_raw_data.extraction.line_items.length})
-                    </h4>
-                  </div>
-                  <div className="overflow-x-auto p-4">
-                    <table className="w-full min-w-[620px] text-left text-xs">
-                      <thead style={{ color: 'var(--text-muted)' }}>
-                        <tr>
-                          <th className="px-2 py-2 font-medium">#</th>
-                          <th className="px-2 py-2 font-medium">Description</th>
-                          <th className="px-2 py-2 font-medium">Code</th>
-                          <th className="px-2 py-2 font-medium">Qty</th>
-                          <th className="px-2 py-2 font-medium">Unit Price</th>
-                          <th className="px-2 py-2 font-medium">Amount</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {selectedInvoice.ocr_raw_data.extraction.line_items.map((line: any, index: number) => (
-                          <tr key={`${line?.id || line?.line_number || index}`} style={{ borderTop: '1px solid var(--border-subtle)', color: 'var(--text-primary)' }}>
-                            <td className="px-2 py-2">{line?.line_number || index + 1}</td>
-                            <td className="max-w-[260px] break-words px-2 py-2">{line?.description || line?.material_name || line?.item_description || 'N/A'}</td>
-                            <td className="px-2 py-2">{line?.material_code || line?.item_code || line?.code || 'N/A'}</td>
-                            <td className="px-2 py-2">{line?.quantity ?? line?.qty ?? 'N/A'} {line?.unit || ''}</td>
-                            <td className="px-2 py-2">{line?.unit_price ?? line?.price ?? 'N/A'}</td>
-                            <td className="px-2 py-2">{line?.amount ?? line?.line_total ?? line?.total ?? 'N/A'}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </section>
-              )}
-
-              {selectedInvoice.exceptions?.some((exception: any) => ['OPEN', 'PENDING'].includes(String(exception.status).toUpperCase())) && (
-                <div className="mt-5 rounded-xl p-4" style={{ background: 'color-mix(in srgb, var(--accent-amber) 10%, transparent)', border: '1px solid color-mix(in srgb, var(--accent-amber) 25%, transparent)' }}>
-                  <p className="text-xs font-semibold uppercase tracking-wide" style={{ color: 'var(--accent-amber)' }}>Open issues</p>
-                  <ul className="mt-2 space-y-1 text-sm" style={{ color: 'var(--text-primary)' }}>
-                    {selectedInvoice.exceptions.filter((exception: any) => ['OPEN', 'PENDING'].includes(String(exception.status).toUpperCase())).map((exception: any) => (
-                      <li key={exception.id || exception.code}>{exception.message || exception.description || exception.code || 'Review required'}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-
-              {orderedSignatures(selectedInvoice).length > 0 && (
-                <div className="mt-5 rounded-xl p-4" style={{ background: 'var(--bg-elevated)', border: '1px solid var(--border-subtle)' }}>
-                  <p className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>Approval progress</p>
-                  <div className="mt-3 space-y-2">
-                    {orderedSignatures(selectedInvoice).map((signature) => (
-                      <div key={signature.id} className="flex items-center justify-between text-sm">
-                        <span style={{ color: 'var(--text-primary)' }}>{signature.signatory_name || signature.signatory_role}</span>
-                        <span className="inline-flex items-center gap-1" style={{ color: signature.signed_at ? 'var(--accent-lime)' : 'var(--accent-amber)' }}>
-                          {signature.signed_at ? <CheckCircle className="h-4 w-4" /> : <Clock className="h-4 w-4" />}
-                          {signature.signed_at ? 'Signed' : 'Pending'}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <div className="sticky bottom-0 flex flex-col gap-2 px-6 py-4 sm:flex-row sm:items-center sm:justify-end" style={{ borderTop: '1px solid var(--border-color)', background: 'var(--bg-card)' }}>
-              <button type="button" onClick={closeInvoicePreview} className="rounded-xl px-4 py-2.5 text-sm font-medium" style={{ background: 'var(--bg-elevated)', color: 'var(--text-secondary)', border: '1px solid var(--border-color)' }}>Close</button>
-              <button type="button" onClick={() => setShowReturnModal(true)} className="inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold" style={{ background: 'color-mix(in srgb, var(--accent-amber) 12%, transparent)', color: 'var(--accent-amber)', border: '1px solid color-mix(in srgb, var(--accent-amber) 28%, transparent)' }}><RotateCcw className="h-4 w-4" /> Return</button>
-              <button type="button" onClick={handleApprove} disabled={approving} className="inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold" style={{ background: 'var(--accent-lime)', color: 'var(--bg-base)' }}>
-                {approving ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle className="h-4 w-4" />}
-                {approving ? 'Approving…' : 'Approve (A)'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
       {showPdfModal && selectedInvoice && (
         <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/65 p-3 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="approval-pdf-title" onMouseDown={(event) => { if (event.target === event.currentTarget) { setShowPdfModal(false); setShowSystemInvoiceSideBySide(false); } }}>
           <div className={`flex h-[92vh] w-full ${showSystemInvoiceSideBySide ? 'max-w-7xl' : 'max-w-5xl'} flex-col overflow-hidden rounded-2xl`} style={{ background: 'var(--bg-card)', border: '1px solid var(--border-color)', boxShadow: '0 24px 80px rgba(0,0,0,0.45)' }}>
@@ -813,25 +790,68 @@ export default function ApprovalInbox() {
                     <div><h4 className="text-base font-semibold" style={{ color: 'var(--text-primary)' }}>System invoice</h4><p className="mt-0.5 text-xs" style={{ color: 'var(--text-muted)' }}>Extracted and system-recorded values</p></div>
                     <span className="rounded-full px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wide" style={{ background: 'color-mix(in srgb, var(--accent-purple) 12%, transparent)', color: 'var(--accent-purple)' }}>Side by side</span>
                   </div>
-                  <div className="space-y-3">
-                    {QUICK_VIEW_SECTIONS.map((section) => (
-                      <section key={section.title} className="overflow-hidden rounded-xl" style={{ border: '1px solid var(--border-color)' }}>
-                        <div className="px-3 py-2.5" style={{ background: 'var(--bg-elevated)', borderBottom: '1px solid var(--border-subtle)' }}><h5 className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>{section.title}</h5></div>
+                  <div className="rounded-xl p-3" style={{ background: 'color-mix(in srgb, var(--accent-blue) 7%, transparent)', border: '1px solid color-mix(in srgb, var(--accent-blue) 20%, transparent)' }}>
+                    <p className="mb-2 text-[10px] font-semibold uppercase tracking-wide" style={{ color: 'var(--accent-blue)' }}>Decision summary</p>
+                    <div className="grid grid-cols-2 gap-2">
+                      {[
+                        ['Invoice number', selectedInvoice.invoice_number],
+                        ['Vendor', selectedInvoice.vendor_name],
+                        ['Invoice date', formatQuickViewValue(selectedInvoice, { label: 'Invoice Date', field: 'invoice_date', format: 'date' })],
+                        ['Due date', formatQuickViewValue(selectedInvoice, { label: 'Due Date', field: 'due_date', format: 'date' })],
+                        ['Amount', formatQuickViewValue(selectedInvoice, { label: 'Amount', field: 'total_amount', format: 'amount' })],
+                        ['PO / MPO', [selectedInvoice.po_number, selectedInvoice.mpo_number].filter(Boolean).join(' / ') || 'N/A'],
+                        ['Header', formatQuickViewValue(selectedInvoice, { label: 'Header', field: '__document_classification_type' })],
+                        ['Status', selectedInvoice.status],
+                      ].map(([label, value]) => (
+                        <div key={label} className="rounded-lg p-2" style={{ background: 'var(--bg-card)', border: '1px solid var(--border-subtle)' }}>
+                          <p className="text-[10px] uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>{label}</p>
+                          <p className="mt-1 break-words text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>{value || 'N/A'}</p>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  {selectedInvoice.exceptions?.some((exception: any) => ['OPEN', 'PENDING'].includes(String(exception.status).toUpperCase())) && (
+                    <div className="rounded-xl p-3" style={{ background: 'color-mix(in srgb, var(--accent-amber) 10%, transparent)', border: '1px solid color-mix(in srgb, var(--accent-amber) 25%, transparent)' }}>
+                      <p className="text-xs font-semibold uppercase tracking-wide" style={{ color: 'var(--accent-amber)' }}>Review before approval</p>
+                      <div className="mt-2 space-y-2">
+                        {selectedInvoice.exceptions.filter((exception: any) => ['OPEN', 'PENDING'].includes(String(exception.status).toUpperCase())).map((exception: any) => (
+                          <div key={exception.id || exception.code} className="flex items-start justify-between gap-2 text-xs" style={{ color: 'var(--text-primary)' }}>
+                            <span>{exception.message || exception.description || exception.code || 'Review required'}</span>
+                            <span className="shrink-0 rounded-full px-2 py-0.5 font-semibold" style={{ background: 'color-mix(in srgb, var(--accent-amber) 18%, transparent)', color: 'var(--accent-amber)' }}>Review</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="space-y-2">
+                    {QUICK_VIEW_SECTIONS.filter((section) => section.title !== 'Invoice Details').map((section) => (
+                      <details key={section.title} className="overflow-hidden rounded-xl" style={{ border: '1px solid var(--border-color)' }}>
+                        <summary className="cursor-pointer px-3 py-2.5 text-xs font-semibold" style={{ background: 'var(--bg-elevated)', color: 'var(--text-primary)' }}>{section.title}</summary>
                         <div className="grid grid-cols-1 gap-2 p-3 sm:grid-cols-2">
                           {section.fields.map((field) => <div key={field.field} className="rounded-lg p-2.5" style={{ background: 'var(--bg-card)', border: '1px solid var(--border-subtle)' }}><p className="text-[10px] uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>{field.label}</p><p className="mt-1 break-words text-xs font-medium" style={{ color: 'var(--text-primary)' }}>{formatQuickViewValue(selectedInvoice, field)}</p></div>)}
                         </div>
-                      </section>
+                      </details>
                     ))}
                   </div>
                 </div>
               )}
             </div>
-            <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3" style={{ borderTop: '1px solid var(--border-color)' }}>
+            <div className="sticky bottom-0 flex flex-wrap items-center justify-between gap-2 px-5 py-3" style={{ borderTop: '1px solid var(--border-color)', background: 'var(--bg-card)' }}>
               <button type="button" onClick={() => setShowSystemInvoiceSideBySide((current) => !current)} className="inline-flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold" style={{ background: 'color-mix(in srgb, var(--accent-blue) 10%, transparent)', color: 'var(--accent-blue)', border: '1px solid color-mix(in srgb, var(--accent-blue) 24%, transparent)' }}>
                 {showSystemInvoiceSideBySide ? <PanelRightClose className="h-4 w-4" /> : <PanelRightOpen className="h-4 w-4" />}
                 {showSystemInvoiceSideBySide ? 'Hide system invoice' : 'View system invoice'}
               </button>
-              <button type="button" onClick={() => { setShowPdfModal(false); setShowSystemInvoiceSideBySide(false); }} className="rounded-xl px-4 py-2 text-sm font-semibold" style={{ background: 'var(--accent-purple)', color: 'var(--text-inverse)' }}>Back to invoice</button>
+              <ApprovalActionBar
+                approving={approving}
+                canReturn={canReturn}
+                canReject={canReject}
+                onReturn={openReturnModal}
+                onReject={() => setShowRejectModal(true)}
+                onApprove={() => void handleApprove()}
+                onApproveAndNext={() => void handleApproveAndNext()}
+              />
             </div>
           </div>
         </div>

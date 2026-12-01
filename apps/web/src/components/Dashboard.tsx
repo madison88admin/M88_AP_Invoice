@@ -569,7 +569,11 @@ export default function Dashboard({ mode = 'dashboard' }: { mode?: 'dashboard' |
   // Some legacy/imported rows predate persisted duplicate flags. Build the
   // duplicate view from the invoice number as the source of truth as well.
   const invoiceNumberCounts = new Map<string, number>();
-  for (const invoice of roleFilteredInvoices) {
+  const duplicateSourceInvoices = roleFilteredInvoices.filter((invoice) => {
+    const status = String(invoice.status || '').toUpperCase();
+    return status !== InvoiceStatus.CANCELLED && status !== 'REJECTED';
+  });
+  for (const invoice of duplicateSourceInvoices) {
     const key = invoiceNumberKey(invoice);
     if (key) invoiceNumberCounts.set(key, (invoiceNumberCounts.get(key) || 0) + 1);
   }

@@ -240,15 +240,29 @@ function isDuplicateInvoice(invoice: MockInvoice): boolean {
     || ['DUPLICATE_REVIEW', 'REVISION_REVIEW'].includes(workflowStatus);
 }
 
-/** Match the accounting duplicate key while keeping the printed number intact. */
+/**
+ * Match the accounting duplicate key without treating a printed invoice number
+ * as proof of duplication. OCR/imports can reuse the printed number for a
+ * sales-order reference, a legacy record, or a revised document. Prefer the
+ * persisted normalized reference; only compare legacy rows with other legacy
+ * rows, and keep the vendor identity in the key.
+ */
 function invoiceNumberKey(invoice: MockInvoice): string {
   const record = invoice as any;
-  const raw = String(record.normalized_invoice_number || invoice.invoice_number || '').trim().toUpperCase();
-  if (!raw) return '';
-  return raw.replace(/[^A-Z0-9]/g, '')
+  const normalized = String(record.normalized_invoice_number || '').trim().toUpperCase();
+  const printed = String(invoice.invoice_number || '').trim().toUpperCase();
+  const reference = normalized || printed;
+  if (!reference) return '';
+  const vendor = String(record.vendor_id || record.vendor?.id || record.vendor_name_raw || record.vendor?.name || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '');
+  const cleanedReference = reference.replace(/[^A-Z0-9]/g, '')
     .replace(/(?:REV(?:ISION)?|CORR(?:ECTED)?|REPLACEMENT)$/i, '')
     .replace(/^0+(?=\d)/, '')
     .replace(/^([A-Z]+)0+(?=\d)/, '$1');
+  if (!cleanedReference) return '';
+  return `${normalized ? 'N' : 'L'}:${cleanedReference}:V:${vendor}`;
 }
 
 /** True when a coordinator still needs to resolve a PO or vendor problem. */

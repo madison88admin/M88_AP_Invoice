@@ -1554,7 +1554,7 @@ const MAX_AUTO_REVIEW_RETRIES = Math.max(0, Math.min(3, Number(process.env.INTAK
 
 function isRetryableQueueReason(reason: string): boolean {
   if (!reason) return false;
-  if (/shipping|non[- ]invoice|packing|airway|air\s*way\s*bill|delivery|document type .*not eligible|currency .*requires manual review|currency blank requires/i.test(reason)) return false;
+  if (/shipping|non[- ]invoice|packing|airway|air\s*way\s*bill|delivery|debit\s+note|credit\s+note|document type .*not eligible|currency .*requires manual review|currency blank requires/i.test(reason)) return false;
   return /ocr|confidence|could not be extracted|valid .* amount|provider|timeout|rate limit|429|5\d\d|network|connection|temporary|quota|not a function|undefined is not a function/i.test(reason);
 }
 
@@ -1562,6 +1562,7 @@ function isLikelyInvoiceFilename(fileName: string): boolean {
   // Normalize separators so `Packing_List` / `AWB-123` behave like spaced words.
   const normalized = fileName.replace(/[_-]+/g, ' ');
   if (isObviouslyNonInvoiceFilename(fileName)) return false;
+  if (/\b(?:debit|credit)\s+note\b|装箱明细/i.test(normalized)) return false;
   if (NON_INVOICE_HINTS.test(normalized)
     || /\b(?:PL|AWB|BL|DO|ML)\b/i.test(normalized)
     || /artwork|care\s*label|hangtag|barcode|tech\s*pack|trim\s*(?:received|sample)/i.test(normalized)) return false;
@@ -1727,7 +1728,11 @@ async function queueRetryableFiles(): Promise<void> {
         select: { stage: true, error: true, created_at: true, message_id: true, metadata: true },
       });
       if (latest?.stage === 'CREATED') continue;
-      if (latest?.error && !isRetryableQueueReason(latest.error)) continue;
+      const latestMetadata = latest?.metadata && typeof latest.metadata === 'object'
+        ? latest.metadata as Record<string, unknown>
+        : {};
+      const latestReason = String(latest?.error || latestMetadata.reason || '');
+      if (latestReason && !isRetryableQueueReason(latestReason)) continue;
 
       const retryCount = await prisma.emailIntakeEvent.count({
         where: { source: 'POWER_AUTOMATE', file_name: fileName, stage: 'RETRY_QUEUED' as any },
@@ -1739,9 +1744,6 @@ async function queueRetryableFiles(): Promise<void> {
       try {
         fs.renameSync(filePath, targetPath);
         const retryReason = latest?.error || 'Legacy invoice-like queue file without a completed intake event';
-        const latestMetadata = latest?.metadata && typeof latest.metadata === 'object'
-          ? latest.metadata as Record<string, unknown>
-          : {};
         // Older watcher events may not have a message/intake ID. Give the
         // retry a stable key so the monitor can collapse repeated attempts;
         // the new file run still performs the normal exact-file duplicate gate.

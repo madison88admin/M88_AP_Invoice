@@ -509,15 +509,21 @@ export async function getEmailIntakeMonitor(limit = 100) {
       || '',
   );
   const latestByIntake = new Map<string, any>();
+  const terminalFiles = new Set<string>();
   for (const event of allRecentEvents) {
     const key = intakeKey(event);
     if (key && !latestByIntake.has(key)) latestByIntake.set(key, event);
+    if (terminalStages.has(event.stage) && event.file_name) terminalFiles.add(String(event.file_name));
   }
   const recovery_queue = Array.from(latestByIntake.values())
     .filter((event: any) => {
       // REVIEW_REQUIRED is an intentional routing outcome (including
       // non-invoices), not an operationally stuck recovery item.
       if (terminalStages.has(event.stage)) return false;
+      // Legacy retry events had no intake/message ID. If the same filename
+      // already has a terminal outcome, do not surface that old retry as a
+      // second active backlog item.
+      if (!event.intake_id && !event.message_id && event.file_name && terminalFiles.has(String(event.file_name))) return false;
       return ['FAILED', 'RECOVERY_REQUIRED', 'UPLOADED', 'RETRY_QUEUED', 'RETRY_ATTEMPT'].includes(String(event.stage));
     })
     .map((event: any) => {

@@ -32,6 +32,11 @@ const PROCESSED_DIR = process.env.WATCHER_PROCESSED_DIR || '/incoming-invoices/p
 const DUPLICATES_DIR = process.env.WATCHER_DUPLICATES_DIR || '/incoming-invoices/duplicates';
 const MANUAL_REVIEW_DIR = process.env.WATCHER_MANUAL_REVIEW_DIR || '/incoming-invoices/manual-review';
 const FAILED_DIR = process.env.WATCHER_FAILED_DIR || '/incoming-invoices/failed';
+// The AP SFTP intake is fed by the invoice flow and must receive the original
+// PDF. Images and connector placeholders are retained for audit, but require a
+// source-PDF re-upload instead of entering OCR or the retry queue. Set to
+// `false` only for an explicitly approved legacy image-intake mailbox.
+const WATCHER_REQUIRE_PDF = String(process.env.WATCHER_REQUIRE_PDF || 'true').toLowerCase() !== 'false';
 const NON_INVOICE_HINTS = /\b(statement|packing\s*(?:list|slip)|delivery\s*(?:note|receipt)|purchase\s*order|sales\s*order|order\s*confirmation|quotation|quote|remittance|receipt|shipping\s*document|shipment\s*document|air\s*way\s*bill|airway\s*bill|awb|bill\s*of\s*lading|cargo\s*manifest|waybill|layout|tech\s*pack|bill\s*stub|account\s*information|forwarder(?:['’]s|s)?\s+billing\s+invoice|expeditors?\s+billing\s+invoice|forwarder(?:['’]s|s)?\s+invoice|expeditors?\s+invoice)\b/i;
 const WATCHER_FILE_TYPES: Record<string, string> = {
   '.pdf': 'application/pdf',
@@ -669,13 +674,27 @@ async function processFileInternal(filePath: string, fileName: string, intakeId:
 
   const contentType = watcherContentType(fileName) || 'application/octet-stream';
   // Power Automate can expose attachment metadata without actual ContentBytes.
-  // Validate PDFs and supported image containers before sending them to OCR.
-  if (fileBuffer.length < 100 || !hasSupportedFileSignature(fileBuffer, contentType)) {
-    const error = `Invalid or empty ${contentType} payload (${fileBuffer.length} bytes). Use Outlook Get attachment content before SFTP Create file.`;
+  // Validate the source container before sending it to OCR. The AP SFTP
+  // channel requires a real PDF; invalid/image payloads remain auditable in
+  // failed/REUPLOAD_REQUIRED instead of becoming invoice records.
+  const sourcePdfRequired = WATCHER_REQUIRE_PDF && contentType !== 'application/pdf';
+  if (sourcePdfRequired || fileBuffer.length < 100 || !hasSupportedFileSignature(fileBuffer, contentType)) {
+    const error = sourcePdfRequired
+      ? `SOURCE_PDF_REQUIRED: ${fileName} is ${contentType}, not a PDF. Re-upload the original source PDF before intake.`
+      : `Invalid or empty ${contentType} payload (${fileBuffer.length} bytes). Use Outlook Get attachment content before SFTP Create file.`;
     logger.error(`[File Watcher] ${fileName}: ${error}`);
     safeMove(processingPath, FAILED_DIR);
     await createAuditLog(null, 'WATCHER_INVALID_FILE', `${fileName}: ${error}`);
-    await recordWatcherIntakeEvent(intakeId, { source: 'POWER_AUTOMATE', stage: 'FAILED', fileName, error, metadata: { bytes: fileBuffer.length, content_type: contentType } });
+    await recordWatcherIntakeEvent(intakeId, {
+      source: 'POWER_AUTOMATE', stage: 'FAILED', fileName, error,
+      metadata: {
+        bytes: fileBuffer.length,
+        content_type: contentType,
+        reupload_required: true,
+        source_pdf_required: true,
+        retryable: false,
+      },
+    });
     await alertEmailIntakeFailure({ source: 'Power Automate SFTP intake', fileName, error });
     return;
   }

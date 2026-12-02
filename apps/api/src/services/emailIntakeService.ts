@@ -24,6 +24,7 @@ import { findActiveBusinessMatch, findExactFileMatch } from './exactFileIntakeSe
 import { getPayableBlockReason, isValidCommercialInvoice } from './payableDocumentGuard';
 import { normalizeInvoiceReference, createDuplicateRevisionReviewFromCandidate } from './accountingControlService';
 import { resolveInvoiceSubtotal } from './financialDetailsService';
+import { validateSourcePdf } from './sourceAttachmentValidation';
 
 const clientId = process.env.GRAPH_API_CLIENT_ID || '';
 const clientSecret = process.env.GRAPH_API_CLIENT_SECRET || '';
@@ -1448,6 +1449,57 @@ export async function processPowerAutomateAttachment(data: PowerAutomateAttachme
       return { success: false, status: 'REVIEW_REQUIRED', error: recoveryReason };
     }
 
+    // Do not send connector metadata, inline images, HTML, or zero-byte
+    // payloads to OCR. The durable upload above intentionally happens first
+    // so the original bytes remain auditable even when a re-upload is needed.
+    const sourceValidation = validateSourcePdf({
+      buffer,
+      fileName: data.fileName,
+      contentType: data.contentType,
+    });
+    if (!sourceValidation.valid) {
+      const recoveryReason = `${sourceValidation.reason} The intake is parked until a valid source PDF is supplied.`;
+      await recordEmailIntakeEvent({
+        source: 'POWER_AUTOMATE',
+        stage: 'RECOVERY_REQUIRED',
+        status: 'REVIEW_REQUIRED',
+        messageId: intakeKey,
+        attachmentId: data.attachmentId,
+        fileName: data.fileName,
+        error: recoveryReason,
+        metadata: {
+          ...provenance,
+          intake_id: intakeKey,
+          storage_path: storagePath,
+          content_type: sourceValidation.contentType,
+          bytes: sourceValidation.bytes,
+          retryable: false,
+          reupload_required: true,
+          source_pdf_required: true,
+        },
+      });
+      await recordIntakeRecoveryCase({
+        intakeId: intakeKey,
+        source: 'POWER_AUTOMATE',
+        messageId: intakeKey,
+        attachmentId: data.attachmentId,
+        fileName: data.fileName,
+        reason: recoveryReason,
+        metadata: {
+          ...provenance,
+          subject: data.emailSubject,
+          content_type: sourceValidation.contentType,
+          bytes: sourceValidation.bytes,
+          storage_path: storagePath,
+          reupload_required: true,
+          source_pdf_required: true,
+        },
+      });
+      await alertEmailIntakeFailure({ source: 'Power Automate source PDF validation', fileName: data.fileName, error: recoveryReason });
+      logger.warn(`[Power Automate] ${data.fileName} parked for source PDF re-upload: ${recoveryReason}`);
+      return { success: false, status: 'REUPLOAD_REQUIRED', error: recoveryReason };
+    }
+
     // Analyze invoice using OCR
     const ocrResult = await analyzeIntakeWithRetry(buffer, data.contentType, data.fileName, 'POWER_AUTOMATE', { intakeKey });
     normalizeFakturPajakExtraction(ocrResult);
@@ -1786,7 +1838,10 @@ export async function recoverOrphanedEmailIntakes(limit = 100): Promise<{ scanne
   });
   let retried = 0;
   let completed = 0;
-  const terminalStages = ['CREATED', 'REVIEW_REQUIRED', 'PDF_REPLACED', 'DUPLICATE', 'SPLIT_COMPLETED'];
+  // RECOVERY_REQUIRED is terminal for automatic recovery: it means the
+  // connector supplied invalid/empty bytes and a human must re-upload the
+  // original PDF. Keeping it terminal prevents an endless retry loop.
+  const terminalStages = ['CREATED', 'REVIEW_REQUIRED', 'PDF_REPLACED', 'DUPLICATE', 'SPLIT_COMPLETED', 'RECOVERY_REQUIRED'];
 
   for (const event of candidates) {
     const intakeId = (event as any).intake_id || event.message_id;
@@ -1876,6 +1931,33 @@ export async function recoverHistoricalIntakeFromSource(input: {
   const recoveryCase = recoveryRows[0];
   if (!recoveryCase) throw new AppError('Recovery case not found.', 404);
   if (recoveryCase.status === 'RECOVERED') return { success: true, status: 'RECOVERED', invoiceId: recoveryCase.recovered_invoice_id };
+
+  const sourceValidation = validateSourcePdf({
+    buffer: input.buffer,
+    fileName: input.fileName,
+    contentType: input.contentType || 'application/pdf',
+  });
+  if (!sourceValidation.valid) {
+    const recoveryReason = `${sourceValidation.reason} Supply the original valid PDF; this recovery attempt was not queued.`;
+    await recordEmailIntakeEvent({
+      source: 'POWER_AUTOMATE',
+      stage: 'RECOVERY_REQUIRED',
+      status: 'REVIEW_REQUIRED',
+      messageId: input.intakeId,
+      fileName: input.fileName,
+      error: recoveryReason,
+      metadata: {
+        intake_id: input.intakeId,
+        source_reupload: true,
+        reupload_required: true,
+        source_pdf_required: true,
+        content_type: sourceValidation.contentType,
+        bytes: sourceValidation.bytes,
+      },
+    });
+    await prisma.$executeRawUnsafe(`UPDATE "APInvoice_IntakeRecoveryCase" SET status='REUPLOAD_REQUIRED', attempts=COALESCE(attempts,0)+1, last_error=$2, updated_at=NOW() WHERE intake_id=$1`, input.intakeId, recoveryReason);
+    return { success: false, status: 'REUPLOAD_REQUIRED', error: recoveryReason };
+  }
 
   const attempt = Number(recoveryCase.attempts || 0) + 1;
   await prisma.$executeRawUnsafe(`UPDATE "APInvoice_IntakeRecoveryCase" SET status='RETRY_QUEUED', attempts=$2, last_error=NULL, updated_at=NOW() WHERE intake_id=$1`, input.intakeId, attempt);

@@ -484,21 +484,41 @@ export async function checkEmailPollHealth(): Promise<void> {
 
 export async function getEmailIntakeMonitor(limit = 100) {
   const safeLimit = Math.min(500, Math.max(1, limit));
-  const [events, latestPoll, failures24h, reviewRecords] = await Promise.all([
-    prisma.emailIntakeEvent.findMany({ orderBy: { created_at: 'desc' }, take: safeLimit }),
+  // Read a larger recent window so repeated retry events can be collapsed by
+  // intake ID before the recovery queue is presented. Returning every retry
+  // attempt made the UI look like hundreds of active stuck intakes even when
+  // most had already reached a terminal review/created/duplicate outcome.
+  const [allRecentEvents, latestPoll, failures24h, reviewRecords] = await Promise.all([
+    prisma.emailIntakeEvent.findMany({ orderBy: { created_at: 'desc' }, take: Math.min(5000, safeLimit * 10) }),
     prisma.emailIntakeEvent.findFirst({ where: { source: 'GRAPH', stage: 'POLL_SUCCESS' }, orderBy: { created_at: 'desc' } }),
     prisma.emailIntakeEvent.count({ where: { status: 'FAILED', created_at: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) } } }),
     (prisma as any).intakeReviewRecord?.findMany
       ? (prisma as any).intakeReviewRecord.findMany({ where: { status: 'OPEN' }, orderBy: { created_at: 'desc' }, take: safeLimit })
       : Promise.resolve([]),
   ]);
+  const events = allRecentEvents.slice(0, safeLimit);
   const terminalStages = new Set(['CREATED', 'REVIEW_REQUIRED', 'PDF_REPLACED', 'DUPLICATE', 'SPLIT_COMPLETED']);
-  const terminalIntakes = new Set(events.filter((event: any) => terminalStages.has(event.stage)).map((event: any) => event.intake_id || event.message_id));
-  const recovery_queue = events
+  const intakeKey = (event: any) => String(
+    event.intake_id
+      || event.message_id
+      // Legacy watcher retry events did not carry an intake/message ID. Use
+      // the filename as their stable grouping key so 3 retry attempts for one
+      // parked file do not appear as 3 separate active backlogs.
+      || ((event.stage === 'RETRY_QUEUED' || event.stage === 'RETRY_ATTEMPT') && event.file_name ? `file:${event.file_name}` : '')
+      || event.id
+      || '',
+  );
+  const latestByIntake = new Map<string, any>();
+  for (const event of allRecentEvents) {
+    const key = intakeKey(event);
+    if (key && !latestByIntake.has(key)) latestByIntake.set(key, event);
+  }
+  const recovery_queue = Array.from(latestByIntake.values())
     .filter((event: any) => {
-      if (event.stage === 'FAILED' || event.stage === 'REVIEW_REQUIRED' || event.stage === 'RECOVERY_REQUIRED') return true;
-      if (event.stage === 'UPLOADED') return !terminalIntakes.has(event.intake_id || event.message_id);
-      return false;
+      // REVIEW_REQUIRED is an intentional routing outcome (including
+      // non-invoices), not an operationally stuck recovery item.
+      if (terminalStages.has(event.stage)) return false;
+      return ['FAILED', 'RECOVERY_REQUIRED', 'UPLOADED', 'RETRY_QUEUED', 'RETRY_ATTEMPT'].includes(String(event.stage));
     })
     .map((event: any) => {
       const text = `${event.error || ''}`.toLowerCase();

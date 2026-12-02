@@ -1770,10 +1770,19 @@ export async function recoverOrphanedEmailIntakes(limit = 100): Promise<{ scanne
   if (!isDbEnabled()) return { scanned: 0, retried: 0, completed: 0 };
 
   const cutoff = new Date(Date.now() - 2 * 60 * 1000);
-  const candidates = await prisma.emailIntakeEvent.findMany({
+  const candidateEvents = await prisma.emailIntakeEvent.findMany({
     where: { source: 'POWER_AUTOMATE', stage: 'UPLOADED', created_at: { lt: cutoff } },
     orderBy: { created_at: 'asc' },
     take: Math.min(250, Math.max(1, limit)),
+  });
+  // SFTP files are processed by fileWatcherService. They share the
+  // POWER_AUTOMATE monitoring source for historical compatibility, but do not
+  // have an email attachment/storage object to recover here. Treating them as
+  // email uploads created thousands of misleading SOURCE_RECOVERY_REQUIRED
+  // cases and repeatedly scanned the same parked files.
+  const candidates = candidateEvents.filter((event: any) => {
+    const metadata = event.metadata && typeof event.metadata === 'object' ? event.metadata as Record<string, unknown> : {};
+    return String(metadata.channel || '').toUpperCase() !== 'SFTP';
   });
   let retried = 0;
   let completed = 0;

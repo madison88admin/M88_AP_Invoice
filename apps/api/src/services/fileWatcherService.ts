@@ -1724,7 +1724,7 @@ async function queueRetryableFiles(): Promise<void> {
       const latest = await prisma.emailIntakeEvent.findFirst({
         where: { source: 'POWER_AUTOMATE', file_name: fileName },
         orderBy: { created_at: 'desc' },
-        select: { stage: true, error: true, created_at: true },
+        select: { stage: true, error: true, created_at: true, message_id: true, metadata: true },
       });
       if (latest?.stage === 'CREATED') continue;
       if (latest?.error && !isRetryableQueueReason(latest.error)) continue;
@@ -1739,9 +1739,16 @@ async function queueRetryableFiles(): Promise<void> {
       try {
         fs.renameSync(filePath, targetPath);
         const retryReason = latest?.error || 'Legacy invoice-like queue file without a completed intake event';
+        const latestMetadata = latest?.metadata && typeof latest.metadata === 'object'
+          ? latest.metadata as Record<string, unknown>
+          : {};
+        // Older watcher events may not have a message/intake ID. Give the
+        // retry a stable key so the monitor can collapse repeated attempts;
+        // the new file run still performs the normal exact-file duplicate gate.
+        const retryIntakeId = String(latest?.message_id || latestMetadata.intake_id || `watcher:${crypto.createHash('sha256').update(fileName).digest('hex').slice(0, 32)}`);
         await recordEmailIntakeEvent({
-          source: 'POWER_AUTOMATE', stage: 'RETRY_QUEUED', fileName,
-          metadata: { retry_count: retryCount + 1, reason: retryReason, from: queue.directory },
+          source: 'POWER_AUTOMATE', stage: 'RETRY_QUEUED', messageId: retryIntakeId, fileName,
+          metadata: { retry_count: retryCount + 1, reason: retryReason, from: queue.directory, intake_id: retryIntakeId },
         });
         await createAuditLog(null, 'WATCHER_RETRY_QUEUED', `${fileName}: queued for OCR/AI retry ${retryCount + 1}/${MAX_AUTO_REVIEW_RETRIES}`);
         queued += 1;

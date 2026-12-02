@@ -192,4 +192,20 @@ describe('email intake monitoring', () => {
       review_records: [],
     });
   });
+
+  it('collapses retry events and excludes intentional review routing from recovery', async () => {
+    const now = new Date();
+    mocks.eventFindMany.mockResolvedValue([
+      { id: 'review-1', file_name: 'packing-list.pdf', stage: 'REVIEW_REQUIRED', status: 'REVIEW_REQUIRED', created_at: now },
+      { id: 'retry-2', file_name: 'invoice.pdf', stage: 'RETRY_ATTEMPT', status: 'SUCCESS', created_at: now },
+      { id: 'retry-1', file_name: 'invoice.pdf', stage: 'RETRY_QUEUED', status: 'SUCCESS', created_at: new Date(now.getTime() - 1000) },
+    ]);
+    mocks.eventFindFirst.mockResolvedValue(null);
+    mocks.eventCount.mockResolvedValue(0);
+    mocks.reviewFindMany.mockResolvedValue([]);
+
+    const result = await getEmailIntakeMonitor(50);
+    expect(result.recovery_queue).toHaveLength(1);
+    expect(result.recovery_queue[0]).toEqual(expect.objectContaining({ file_name: 'invoice.pdf', stage: 'RETRY_ATTEMPT' }));
+  });
 });

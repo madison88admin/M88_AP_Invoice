@@ -62,6 +62,8 @@ export const NON_PAYABLE_DOCUMENT_TYPES = new Set<string>([
   'FORWARDER_INVOICE',
   'EXPEDITOR_INVOICE',
   'EXPEDITORS_INVOICE',
+  'WAYBILL',
+  'WAYBILL_DOC',
 ]);
 
 /**
@@ -88,7 +90,7 @@ const HARD_EXCLUDED_FILENAME_HINTS =
 
 /** Strong headings for payment/shipment paperwork, even when OCR labels it INVOICE. */
 const NON_PAYABLE_TEXT_HINTS =
-  /\b(?:shipment\s+receipt|bill\s+payment|payment\s+bill|payment\s+receipt)\b/i;
+  /(?:\b(?:shipment\s+receipt|bill\s+payment|payment\s+bill|payment\s+receipt)\b|(?:^|\n)\s*\*?waybill\s+doc\*?|(?:^|\n)\s*waybill\s*[:#]?\s*[A-Z0-9-]{4,})/i;
 
 /** Debit notes are never payable AP invoice records, even when OCR misses the document type. */
 const DEBIT_NOTE_HINTS = /\bDEBIT\s+(?:NOTE|MEMO)\b/i;
@@ -104,13 +106,33 @@ const CUSTOMS_ONLY_HINTS = /\b(?:for\s+customs\s+(?:purpose|clearance)\s+only|cu
 // An "EXPORT INVOICE" header is a customs/shipping document, not the
 // supplier payable invoice. This must win even when OCR also returns complete
 // invoice-like fields or labels it as COMMERCIAL_INVOICE.
-const EXPORT_INVOICE_HEADING = /(?:^|\n)\s*export\s+invoice\b/i;
+const EXPORT_INVOICE_HEADING = /(?:^|\n)\s*export\s*invoice\b/i;
 
 // Business rule: these headers identify supporting/customs paperwork, not the
 // supplier payable invoice. They must remain blocked even if an OCR engine
 // also extracts a complete invoice number/date/amount or incorrectly labels
 // the document as INVOICE.
-const STRICT_NON_PAYABLE_HEADER = /\b(?:export\s+invoice|tech\s+pack|trim\s+(?:receipt|received|sample)|(?:forwarder|expeditor)(?:['’]s|s)?\s+(?:billing\s+)?invoice)\b/i;
+const STRICT_NON_PAYABLE_HEADER = /\b(?:export\s*invoice|tech\s*pack|trim\s*(?:receipt|received|sample)|(?:forwarder|expeditor)(?:['’]s|s)?\s*(?:billing\s*)?invoice)\b/i;
+
+function compactEntityName(value: unknown): string {
+  return String(value || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+/**
+ * Madison88-issued commercial/export documents are not supplier payables.
+ * Older OCR rows sometimes used the issuer (Madison88) as `vendor_name`,
+ * which then created an UNKNOWN VENDOR record. Block only an exact internal
+ * entity identity plus invoice/commercial header evidence; do not infer from
+ * a generic ship-to or customer name.
+ */
+function isInternalMadisonIssuer(doc: PayableCheckInput): boolean {
+  const vendorKey = compactEntityName(doc.vendor_name);
+  const billToKey = compactEntityName(doc.bill_to_entity);
+  const internalKeys = new Set(['MADISON88', 'MADISON88LTD', 'MADISON88LIMITED', 'MADISON88HKLIMITED', 'MADISONLIMITED']);
+  const firstPage = String(doc.raw_text || '').slice(0, 1800);
+  const hasInvoiceHeader = /\b(?:commercial\s+invoice|sales\s+invoice|invoice)\b/i.test(firstPage);
+  return Boolean(hasInvoiceHeader && (internalKeys.has(vendorKey) || (billToKey && vendorKey === billToKey)));
+}
 
 function hasStrictNonPayableHeader(doc: PayableCheckInput, docType: string): boolean {
   if (['EXPORT_INVOICE', 'TECH_PACK', 'TRIM_RECEIPT', 'FORWARDER_BILLING_INVOICE', 'EXPEDITOR_BILLING_INVOICE', 'FORWARDER_INVOICE', 'EXPEDITOR_INVOICE'].includes(docType)) return true;
@@ -227,6 +249,7 @@ export interface PayableCheckInput {
   fileName?: string | null;
   invoice_number?: string | null;
   vendor_name?: string | null;
+  bill_to_entity?: string | null;
   total_amount?: unknown;
   currency?: string | null;
   invoice_date?: string | Date | null;
@@ -295,6 +318,9 @@ export function getPayableBlockReason(
   ).toUpperCase();
   const isProforma = docType === 'PROFORMA' || docType === 'PROFORMA_INVOICE';
   const rawText = String(doc.raw_text || '');
+  if (isInternalMadisonIssuer(doc)) {
+    return 'Document issuer matches the Madison88 bill-to entity; it is a commercial/sales document, not a supplier payable invoice';
+  }
   if (hasStrictNonPayableHeader(doc, docType)) {
     return `Document header identifies ${docType || 'a non-invoice document'} and is not eligible for payable invoice creation`;
   }
@@ -404,6 +430,7 @@ export function validatePayableDocument(invoice: {
     fileName,
     invoice_number: invoice.invoice_number,
     vendor_name: invoice.vendor_name_raw,
+    bill_to_entity: (invoice as any).bill_to_entity,
     total_amount: invoice.total_amount == null ? null : String(invoice.total_amount),
     invoice_date: invoice.invoice_date,
     document_classification: ocrRaw.document_classification,

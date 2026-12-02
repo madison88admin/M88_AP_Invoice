@@ -28,6 +28,20 @@ function normalizeVendorName(name: string): string {
     .trim();
 }
 
+/**
+ * OCR commonly removes all spaces from a supplier header (for example,
+ * `VELAVIETNAMPACKAGINGLIMITEDCOMPANY.`). Keep the readable normalization
+ * above for display/ranking, but use this compact key only for exact alias
+ * corroboration. It is never used as a fuzzy/partial match.
+ */
+export function compactVendorName(name: string): string {
+  return normalizeVendorName(name)
+    // OCR may concatenate the legal suffix to the preceding word, so word
+    // boundaries are not sufficient here (e.g. PACKAGINGLIMITEDCOMPANY).
+    .replace(/(?:LIMITED|CORPORATION|INCORPORATED|CORP|LLC|PTE|SDN|BHD|LTD)/g, '')
+    .replace(/[^A-Z0-9]/g, '');
+}
+
 function normalizedBankFingerprint(vendor: any): string | null {
   const values = [vendor.beneficiary_name, vendor.bank_name, vendor.account_number, vendor.swift_code, vendor.aba_routing_number]
     .map((value) => String(value || '').trim().toUpperCase());
@@ -132,7 +146,29 @@ async function matchVendorByName(vendorName: string): Promise<VendorMatchResult 
     }
     if (aliasCandidates.length > 0) return null;
 
-    // Step 4: Fuzzy match (Levenshtein distance ≤ 3, case-insensitive)
+    // Step 4: Exact compact match for OCR headers that lost spaces or
+    // punctuation. Require a reasonably long key so short names cannot
+    // accidentally collide; conflicting bank masters remain unresolved.
+    const compactInput = compactVendorName(vendorName);
+    if (compactInput.length >= 8) {
+      const compactCandidates = rankedVendors.filter((vendor: any) =>
+        [vendor.name, vendor.beneficiary_name, ...(vendor.name_aliases || [])]
+          .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
+          .some((value) => compactVendorName(value) === compactInput)
+      );
+      const compactVendor = selectSafeCandidate(compactCandidates, vendorName);
+      if (compactVendor) {
+        return {
+          vendor_id: compactVendor.id,
+          vendor_name: compactVendor.name,
+          match_type: 'alias',
+          confidence: 0.93,
+        };
+      }
+      if (compactCandidates.length > 0) return null;
+    }
+
+    // Step 5: Fuzzy match (Levenshtein distance ≤ 3, case-insensitive)
     for (const vendor of rankedVendors) {
       const candidateNames = [vendor.name, vendor.beneficiary_name].filter(
         (value): value is string => typeof value === 'string' && value.trim().length > 0
@@ -152,7 +188,7 @@ async function matchVendorByName(vendorName: string): Promise<VendorMatchResult 
       }
     }
 
-    // Step 5: Partial match on key tokens from either the canonical vendor or
+    // Step 6: Partial match on key tokens from either the canonical vendor or
     // the beneficiary name.
     const inputTokens = normalizedInput.split(/\s+/).filter(t => t.length > 2);
     for (const vendor of rankedVendors) {

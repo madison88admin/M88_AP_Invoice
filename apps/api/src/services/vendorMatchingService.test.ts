@@ -15,7 +15,7 @@ vi.mock('../config/database', () => ({
   },
 }));
 
-import { matchOrCreateVendor, matchVendor } from './vendorMatchingService';
+import { compactVendorName, matchOrCreateVendor, matchVendor } from './vendorMatchingService';
 
 function vendor(overrides: Record<string, any> = {}) {
   return {
@@ -36,6 +36,22 @@ beforeEach(() => {
 });
 
 describe('vendor matching financial controls', () => {
+  it('matches OCR headers that lost spaces against a controlled alias', async () => {
+    vendorFindMany.mockResolvedValue([
+      vendor({
+        id: 'vela-id',
+        name: 'VELA VIETNAM PACKAGING LIMITED COMPANY',
+        name_aliases: ['VELA VIETNAM PACKAGING LIMITED COMPANY.'],
+      }),
+    ]);
+
+    expect(compactVendorName('VELA VIETNAM PACKAGING LIMITED COMPANY.')).toBe('VELAVIETNAMPACKAGINGCOMPANY');
+    await expect(matchVendor('VELAVIETNAMPACKAGINGLIMITEDCOMPANY.')).resolves.toMatchObject({
+      vendor_id: 'vela-id',
+      match_type: 'alias',
+    });
+  });
+
   it('normalizes Micro-Pak legal punctuation while preserving supplier words', async () => {
     vendorFindMany.mockResolvedValue([vendor({name:'MICRO-PAK LIMITED'})]);
     await expect(matchVendor('Micro-Pak Ltd.')).resolves.toMatchObject({match_type:'exact',vendor_id:'vendor-1'});

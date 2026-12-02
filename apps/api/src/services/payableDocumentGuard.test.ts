@@ -39,6 +39,18 @@ describe('payableDocumentGuard — getPayableBlockReason', () => {
     expect(getPayableBlockReason({ document_type: 'INVOICE' })).toBeNull();
   });
 
+  it('blocks a Madison88-issued commercial document from AP payable intake', () => {
+    expect(getPayableBlockReason({
+      document_type: 'COMMERCIAL',
+      vendor_name: 'Madison 88',
+      bill_to_entity: 'MADISON_88_LTD',
+      invoice_number: 'DB-NO1130-1',
+      invoice_date: '2026-12-04',
+      total_amount: 2542,
+      raw_text: 'Madison88\nCOMMERCIAL INVOICE\nInvoice No: DB-NO1130-1\nSHIP TO: DB Equipment AS\nTOTAL USD 2542.00',
+    })).toMatch(/Madison88|supplier payable/i);
+  });
+
   it('allows proforma and SALES but blocks DEBIT_NOTE documents', () => {
     expect(getPayableBlockReason({ document_type: 'PROFORMA_INVOICE' })).toBeNull();
     expect(getPayableBlockReason({ document_type: 'PROFORMA' })).toBeNull();
@@ -124,6 +136,18 @@ describe('payableDocumentGuard — getPayableBlockReason', () => {
 
   it('blocks an explicit EXPORT_INVOICE document classification', () => {
     expect(getPayableBlockReason({ document_type: 'EXPORT_INVOICE' })).toMatch(/EXPORT_INVOICE|Export Invoice/);
+    expect(getPayableBlockReason({ document_type: 'COMMERCIAL_INVOICE', raw_text: 'EXPORTINVOICE\nCustoms value USD 100' })).toMatch(/Export Invoice|not eligible/i);
+  });
+
+  it('blocks a WAYBILL DOC header even when OCR classified the document as commercial', () => {
+    expect(getPayableBlockReason({
+      document_type: 'COMMERCIAL',
+      invoice_number: '1951068348',
+      vendor_name: 'PAXAR (CHINA) LIMITED',
+      invoice_date: '2026-11-23',
+      total_amount: 280.61,
+      raw_text: '*WAYBILL DOC*\nDHL\nNot to be attached to package - Hand to Courier\nExport Invoice\nCOMMERCIAL INVOICE WILL BE ISSUED FOR BILLING PURPOSE',
+    })).toMatch(/not eligible|shipping|non-invoice/i);
   });
 
   it('blocks debit-note text or filenames when OCR misses the document type', () => {

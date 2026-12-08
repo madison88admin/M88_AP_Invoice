@@ -324,7 +324,11 @@ export default function ApprovalInbox() {
       if (!cancelled) setServerQueueLoading(false);
     });
     return () => { cancelled = true; };
-  }, [user?.role, currentPage, debouncedSearchQuery, approvalFilter, approvalOrder, queueRefreshToken]);
+  // The shared invoice store refreshes from SSE (and a polling fallback). Keep
+  // this separately server-paginated queue in sync too; otherwise an open
+  // manager inbox can retain the pre-submission page until a manual reload or
+  // filter change even though the coordinator handoff has already completed.
+  }, [user?.role, currentPage, debouncedSearchQuery, approvalFilter, approvalOrder, queueRefreshToken, invoices]);
 
   useEffect(() => {
     if (!showPdfModal || !selectedInvoice) {

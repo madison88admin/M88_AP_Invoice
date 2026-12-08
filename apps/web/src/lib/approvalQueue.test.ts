@@ -83,6 +83,41 @@ describe('returned invoice routing visibility', () => {
 });
 
 describe('approval queue revision alignment', () => {
+  it('moves a manager queue item into the inbox after coordinator submission advances its status', () => {
+    const invoice = {
+      id: 'invoice-handoff',
+      invoice_number: 'TVN-SO-019996-2',
+      vendor_id: 'vendor-1',
+      vendor_name: 'TRIMCO GROUP (VIETNAM CO LTD)',
+      total_amount: 54.16,
+      currency: 'USD',
+      invoice_date: '2026-08-17',
+      invoice_received_date: '2026-08-18',
+      payment_terms: 'NET_30',
+      invoice_type: 'INVOICE',
+      category: 'TRIMS',
+      revision: 1,
+      status: 'PENDING_COORDINATOR',
+      signatures: [
+        { signatory_role: 'COORDINATOR', signed_at: undefined, approval_status: 'PENDING', invoice_revision: 1, ocr_detected: false },
+        { signatory_role: 'PURCHASING_MANAGER', signed_at: undefined, approval_status: 'PENDING', invoice_revision: 1, ocr_detected: false },
+      ],
+      exceptions: [],
+      stage_timestamps: [],
+      audit_logs: [],
+    } as any;
+    const manager = { id: 'manager-1', name: 'Maricar', role: 'PURCHASING_MANAGER' };
+
+    expect(getPendingApprovalsForUser([invoice], manager)).toHaveLength(0);
+
+    invoice.signatures[0].signed_at = '2026-08-18T02:59:54.000Z';
+    invoice.signatures[0].approval_status = 'APPROVED';
+    invoice.status = 'PENDING_MANAGER';
+    invoice.current_approver_role = 'PURCHASING_MANAGER';
+
+    expect(getPendingApprovalsForUser([invoice], manager).map((row) => row.invoice_number)).toEqual(['TVN-SO-019996-2']);
+  });
+
   it('does not show an invoice whose only pending signature belongs to an old revision', () => {
     const invoice = {
       id: 'invoice-revised',

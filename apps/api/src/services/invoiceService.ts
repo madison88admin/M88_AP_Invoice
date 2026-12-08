@@ -1046,6 +1046,14 @@ export const updateInvoice = async (id: string, invoiceData: any, userId: string
         vendor_id: duplicateCheckVendorId,
         invoice_type: (data.invoice_type || existing.invoice_type) as any,
         id: { not: id },
+        // Resolved duplicate/revision rows are retained for audit, but must
+        // not block correcting the surviving invoice's vendor or reference.
+        // Pending reviews and ordinary cancelled invoices still block edits.
+        NOT: {
+          duplicate_review_status: {
+            in: ['DUPLICATE_SUBMISSION', 'CONFIRMED_DUPLICATE', 'SUPERSEDED'],
+          },
+        },
       },
       select: { id: true },
     });

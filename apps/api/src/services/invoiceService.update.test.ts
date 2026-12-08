@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { invoiceFindUnique, invoiceUpdate, signatureUpdateMany, workflowActionCreate, logAuditMock, saveCorrection } = vi.hoisted(() => ({
+const { invoiceFindUnique, invoiceFindFirst, vendorFindFirst, invoiceUpdate, signatureUpdateMany, workflowActionCreate, logAuditMock, saveCorrection } = vi.hoisted(() => ({
   invoiceFindUnique: vi.fn(),
+  invoiceFindFirst: vi.fn(),
+  vendorFindFirst: vi.fn(),
   invoiceUpdate: vi.fn(),
   signatureUpdateMany: vi.fn(),
   workflowActionCreate: vi.fn(),
@@ -11,10 +13,10 @@ const { invoiceFindUnique, invoiceUpdate, signatureUpdateMany, workflowActionCre
 
 vi.mock('../config/database', () => ({
   default: {
-    invoice: { findUnique: invoiceFindUnique, update: invoiceUpdate, findFirst: vi.fn() },
+    invoice: { findUnique: invoiceFindUnique, update: invoiceUpdate, findFirst: invoiceFindFirst },
     signature: { updateMany: signatureUpdateMany },
     invoiceWorkflowAction: { create: workflowActionCreate },
-    vendor: { findFirst: vi.fn(), create: vi.fn() },
+    vendor: { findFirst: vendorFindFirst, create: vi.fn() },
   },
 }));
 
@@ -60,6 +62,8 @@ function existingInvoice(overrides: Record<string, any> = {}) {
 
 beforeEach(() => {
   invoiceFindUnique.mockReset();
+  invoiceFindFirst.mockReset();
+  vendorFindFirst.mockReset();
   invoiceUpdate.mockReset();
   signatureUpdateMany.mockReset();
   workflowActionCreate.mockReset();
@@ -69,9 +73,65 @@ beforeEach(() => {
   workflowActionCreate.mockResolvedValue({});
   logAuditMock.mockResolvedValue({});
   saveCorrection.mockResolvedValue({});
+  invoiceFindFirst.mockResolvedValue(null);
+  vendorFindFirst.mockResolvedValue({ id: 'vendor-avery', name: 'Avery Dennison (PT. Paxar INDONESIA.)' });
 });
 
 describe('updateInvoice persistence and re-approval controls', () => {
+  it('allows vendor correction when the only matching record is already a resolved duplicate', async () => {
+    const existing = existingInvoice({ vendor_id: 'unknown-vendor', status: 'REJECTED' });
+    invoiceFindUnique.mockResolvedValue(existing);
+    invoiceUpdate.mockImplementation(async ({ data }: any) => ({
+      ...existing,
+      ...data,
+      vendor: null,
+      signatures: [],
+      exceptions: [],
+      stage_timestamps: [],
+      status: 'REJECTED',
+    }));
+
+    await updateInvoice(
+      'inv-edit',
+      { vendor_id: 'vendor-avery', edit_reason: 'Correct vendor from matching invoice PDF' },
+      'coordinator-1',
+      'PURCHASING_COORDINATOR',
+      'Sarah'
+    );
+
+    expect(invoiceFindFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
+        vendor_id: 'vendor-avery',
+        NOT: {
+          duplicate_review_status: {
+            in: ['DUPLICATE_SUBMISSION', 'CONFIRMED_DUPLICATE', 'SUPERSEDED'],
+          },
+        },
+      }),
+    }));
+    expect(invoiceUpdate).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ vendor: { connect: { id: 'vendor-avery' } } }),
+    }));
+  });
+
+  it('continues to block an active matching invoice from the same vendor', async () => {
+    const existing = existingInvoice({ vendor_id: 'unknown-vendor', status: 'REJECTED' });
+    invoiceFindUnique.mockResolvedValue(existing);
+    invoiceFindFirst.mockResolvedValue({ id: 'active-match' });
+
+    await expect(updateInvoice(
+      'inv-edit',
+      { vendor_id: 'vendor-avery', edit_reason: 'Correct vendor' },
+      'coordinator-1',
+      'PURCHASING_COORDINATOR',
+      'Sarah'
+    )).rejects.toMatchObject({
+      statusCode: 400,
+      message: 'Invoice number "PCI-26031623" already exists for the selected vendor',
+    });
+    expect(invoiceUpdate).not.toHaveBeenCalled();
+  });
+
   it('persists a rejected-invoice correction, increments revision, and restarts validation', async () => {
     const existing = existingInvoice();
     invoiceFindUnique.mockResolvedValue(existing);

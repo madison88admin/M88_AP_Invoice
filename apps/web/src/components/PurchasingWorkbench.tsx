@@ -59,9 +59,13 @@ export default function PurchasingWorkbench() {
       await api.post(`/api/workbench/duplicates/${pair.invoice.id}/resolve`, {
         resolution,
         related_invoice_id: pair.match.id,
-        note: `Purchasing coordinator reviewed both PDFs and classified as ${resolution}`,
+        note: pair.resolution_mode === 'UNKNOWN_VENDOR_EXACT_PDF_DUPLICATE'
+          ? 'Purchasing coordinator confirmed the identical invoice reference and stored PDF hash; retain the mapped-vendor record and close the UNKNOWN VENDOR email copy.'
+          : `Purchasing coordinator reviewed both PDFs and classified as ${resolution}`,
       });
-      setMessage(resolution === 'REVISION_OF'
+      setMessage(pair.resolution_mode === 'UNKNOWN_VENDOR_EXACT_PDF_DUPLICATE'
+        ? 'UNKNOWN VENDOR email copy closed as a duplicate. The mapped-vendor invoice remains active and editable.'
+        : resolution === 'REVISION_OF'
         ? 'Corrected revision activated. The prior invoice is superseded in audit history, and the new document has been revalidated.'
         : 'Duplicate decision saved.');
       await load();
@@ -207,6 +211,13 @@ export default function PurchasingWorkbench() {
                   <Doc title="Existing active invoice" invoice={pair.match} />
                 </div>
                 <RevisionFieldComparison current={pair.invoice} previous={pair.match} />
+                {pair.resolution_mode === 'UNKNOWN_VENDOR_EXACT_PDF_DUPLICATE' && (
+                  <div className="mt-4 rounded-lg p-3 text-sm" style={{ background: 'color-mix(in srgb, var(--accent-amber) 12%, transparent)', color: 'var(--text-primary)' }}>
+                    <div className="font-semibold">Exact duplicate detected</div>
+                    <div>The UNKNOWN VENDOR email copy has the same invoice reference and PDF as the mapped-vendor record. Marking it duplicate keeps the mapped invoice active and editable.</div>
+                    <Link className="inline-block mt-2 underline" to={`/repository?invoice=${pair.match.id}`}>Open mapped invoice to edit details</Link>
+                  </div>
+                )}
                 {pair.review && (
                   <div className="mt-4 rounded-lg p-3 text-sm" style={{ background: 'color-mix(in srgb, var(--accent-amber) 12%, transparent)', color: 'var(--text-primary)' }}>
                     <div className="font-semibold">Why it was flagged</div>
@@ -215,9 +226,13 @@ export default function PurchasingWorkbench() {
                   </div>
                 )}
                 <div className="flex flex-wrap gap-2 mt-4">
-                  {['KEEP_BOTH', 'MARK_DUPLICATE', 'PROFORMA_TO_FINAL', 'REVISION_OF'].map((resolution) => (
+                  {(pair.resolution_mode === 'UNKNOWN_VENDOR_EXACT_PDF_DUPLICATE'
+                    ? ['MARK_DUPLICATE']
+                    : ['KEEP_BOTH', 'MARK_DUPLICATE', 'PROFORMA_TO_FINAL', 'REVISION_OF']).map((resolution) => (
                     <button key={resolution} onClick={() => resolve(pair, resolution)} className="px-3 py-2 rounded-lg" style={{ background: 'var(--bg-elevated)' }}>
-                      {resolution === 'REVISION_OF' ? 'Accept corrected revision' : resolution.replace(/_/g, ' ')}
+                      {pair.resolution_mode === 'UNKNOWN_VENDOR_EXACT_PDF_DUPLICATE'
+                        ? 'Close UNKNOWN VENDOR copy as duplicate'
+                        : resolution === 'REVISION_OF' ? 'Accept corrected revision' : resolution.replace(/_/g, ' ')}
                     </button>
                   ))}
                 </div>

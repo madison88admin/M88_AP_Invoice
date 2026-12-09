@@ -10,6 +10,11 @@ import { normalizeInvoiceReference, resolveDuplicateRevisionReview } from '../se
 
 const invoiceInclude = { vendor: true, invoice_lines: true, parent_invoice: true, child_invoices: true } as const;
 
+function isUnknownVendorName(value: unknown): boolean {
+  const normalized = String(value ?? '').trim().toUpperCase().replace(/[^A-Z0-9]+/g, ' ');
+  return ['UNKNOWN VENDOR', 'UNKNOWN', 'UNASSIGNED VENDOR', 'UNMATCHED VENDOR'].includes(normalized);
+}
+
 export async function queue(_req: AuthRequest, res: Response, next: NextFunction) {
   try {
     const invoices = await prisma.invoice.findMany({ include: invoiceInclude, orderBy: { created_at: 'desc' }, take: 200 });
@@ -137,28 +142,84 @@ export async function relate(req: AuthRequest, res: Response, next: NextFunction
 export async function duplicates(_req: AuthRequest, res: Response, next: NextFunction) {
   try {
     const flagged = await prisma.invoice.findMany({
-      where: { OR: [{ is_duplicate: true }, { duplicate_review_status: 'PENDING' }], status: { not: 'CANCELLED' } },
-      include: { ...invoiceInclude, duplicate_reviews: { orderBy: { created_at: 'desc' }, take: 3 } },
+      where: {
+        OR: [
+          { is_duplicate: true },
+          { duplicate_review_status: 'PENDING' },
+          // Validation can detect a cross-vendor duplicate without creating a
+          // DuplicateRevisionReview row. Include that actionable exception so
+          // the record does not show a duplicate error while the workbench is
+          // incorrectly empty.
+          { exceptions: { some: { reason: 'DUPLICATE_INVOICE', status: 'PENDING' } } },
+        ],
+        status: { not: 'CANCELLED' },
+      },
+      include: {
+        ...invoiceInclude,
+        duplicate_reviews: { orderBy: { created_at: 'desc' }, take: 3 },
+        exceptions: { where: { reason: 'DUPLICATE_INVOICE', status: 'PENDING' } },
+      },
       orderBy: { created_at: 'desc' },
     });
     const pairs = await Promise.all(flagged.map(async invoice => {
       const review = (invoice as any).duplicate_reviews?.find((candidate: any) => candidate.status === 'PENDING') || null;
-      const match = review?.candidate_invoice_id
+      const duplicateException = (invoice as any).exceptions?.[0] || null;
+      let match = review?.candidate_invoice_id
         ? await prisma.invoice.findUnique({ where: { id: review.candidate_invoice_id }, include: invoiceInclude })
-        : await prisma.invoice.findFirst({
+        : null;
+      if (!match) {
+        const candidates = await prisma.invoice.findMany({
           where: {
             id: { not: invoice.id },
-            vendor_id: invoice.vendor_id,
             invoice_number: { equals: invoice.invoice_number, mode: 'insensitive' },
             status: { not: 'CANCELLED' },
           },
           include: invoiceInclude,
+          take: 50,
         });
+        // Prefer the same source PDF when available, then amount and vendor
+        // agreement. This gives reviewers the strongest comparison candidate
+        // without auto-resolving or changing either invoice.
+        candidates.sort((left: any, right: any) => {
+          const score = (candidate: any) =>
+            (invoice.invoice_hash && candidate.invoice_hash === invoice.invoice_hash ? 4 : 0)
+            + (Number(candidate.total_amount) === Number(invoice.total_amount) ? 2 : 0)
+            + (candidate.vendor_id === invoice.vendor_id ? 1 : 0);
+          return score(right) - score(left);
+        });
+        match = candidates[0] || null;
+      }
+      // Old validation-only duplicate flags do not have a linked candidate.
+      // If the same-reference record is elsewhere in the system, use it as
+      // the comparison target regardless of vendor (cross-vendor conflicts
+      // are precisely the cases that must be reviewed).
       // Never pair an unrelated same-amount invoice as the comparison target.
       const sameReference = match && normalizeInvoiceReference(match.invoice_number) === normalizeInvoiceReference(invoice.invoice_number);
-      return { invoice, match: sameReference ? match : null, review };
+      const validMatch = sameReference ? match : null;
+      const exactPdfMatch = Boolean(invoice.invoice_hash && validMatch?.invoice_hash && invoice.invoice_hash === validMatch.invoice_hash);
+      const invoiceUnknown = isUnknownVendorName((invoice as any).vendor?.name || (invoice as any).vendor_name_raw);
+      const matchUnknown = isUnknownVendorName((validMatch as any)?.vendor?.name || (validMatch as any)?.vendor_name_raw);
+      // If the matched vendor record and UNKNOWN VENDOR copy contain the same
+      // invoice PDF, display the unknown email copy as the duplicate target.
+      // The review relation can point the other way round (canonical row ->
+      // candidate), which previously made MARK_DUPLICATE target the good row.
+      const unknownCopy = exactPdfMatch && invoiceUnknown !== matchUnknown
+        ? (invoiceUnknown ? invoice : validMatch)
+        : null;
+      const canonical = unknownCopy ? (unknownCopy.id === invoice.id ? validMatch : invoice) : null;
+      return {
+        invoice: unknownCopy || invoice,
+        match: unknownCopy ? canonical : validMatch,
+        review: review || (duplicateException ? {
+          reason: duplicateException.detail || 'Duplicate validation found a matching invoice reference.',
+          matching_indicators: null,
+        } : null),
+        duplicate_exception: Boolean(duplicateException),
+        resolution_mode: unknownCopy ? 'UNKNOWN_VENDOR_EXACT_PDF_DUPLICATE' : null,
+        resolution_target_invoice_id: unknownCopy?.id || invoice.id,
+      };
     }));
-    res.json(pairs.filter(x => x.review && x.match));
+    res.json(pairs.filter(x => (x.review || x.duplicate_exception) && x.match));
   } catch (e) { next(e); }
 }
 
@@ -166,6 +227,88 @@ export async function resolveDuplicate(req: AuthRequest, res: Response, next: Ne
   try {
     const { resolution, related_invoice_id, note } = req.body;
     if (!['KEEP_BOTH','MARK_DUPLICATE','PROFORMA_TO_FINAL','REVISION_OF'].includes(resolution)) throw new AppError('Invalid duplicate resolution', 400);
+    if (resolution === 'MARK_DUPLICATE') {
+      const candidateReview = await prisma.duplicateRevisionReview.findFirst({
+        where: { candidate_invoice_id: req.params.id, status: 'PENDING' },
+        orderBy: { created_at: 'desc' },
+        include: {
+          invoice: { include: { vendor: true, payments: true } },
+        },
+      });
+      if (candidateReview) {
+        const candidate = await prisma.invoice.findUnique({
+          where: { id: req.params.id },
+          include: { vendor: true, payments: true, exceptions: { where: { reason: 'DUPLICATE_INVOICE', status: 'PENDING' } } },
+        });
+        const canonical = candidateReview.invoice;
+        const exactReference = candidate && normalizeInvoiceReference(candidate.invoice_number) === normalizeInvoiceReference(canonical.invoice_number);
+        const exactDocument = Boolean(candidate?.invoice_hash && canonical.invoice_hash && candidate.invoice_hash === canonical.invoice_hash);
+        const vendorCorrectionPair = candidate && isUnknownVendorName(candidate.vendor?.name || candidate.vendor_name_raw)
+          && !isUnknownVendorName(canonical.vendor?.name || canonical.vendor_name_raw);
+        if (candidate && exactReference && exactDocument && vendorCorrectionPair) {
+          const protectedStatuses = new Set(['APPROVED', 'POSTED_TO_QB', 'PAYMENT_SCHEDULED', 'PAID', 'PAYMENT_CONFIRMATION_SENT']);
+          const protectedWorkflow = new Set(['APPROVED', 'POSTED_TO_QB', 'PAYMENT_SCHEDULED', 'PAID']);
+          if (candidate.legal_hold || candidate.payments.length > 0 || protectedStatuses.has(String(candidate.status).toUpperCase())
+            || protectedWorkflow.has(String(candidate.workflow_status).toUpperCase())) {
+            throw new AppError('The UNKNOWN VENDOR copy is protected by approval, payment, or legal hold and cannot be closed as a duplicate.', 409);
+          }
+          const reviewedAt = new Date();
+          await prisma.$transaction(async (tx) => {
+            const claimed = await tx.duplicateRevisionReview.updateMany({
+              where: { id: candidateReview.id, status: 'PENDING' },
+              data: {
+                status: 'RESOLVED', classification: 'DUPLICATE_SUBMISSION', reviewer_id: req.user!.id,
+                reviewed_at: reviewedAt, reason: note || `Exact PDF duplicate; retained mapped-vendor invoice ${canonical.invoice_number}`,
+                evidence: { resolution: 'MARK_UNKNOWN_VENDOR_COPY_DUPLICATE', retained_invoice_id: canonical.id, identical_pdf_hash: true },
+              },
+            });
+            if (claimed.count !== 1) throw new AppError('This duplicate review was already resolved by another user.', 409);
+            await tx.invoice.update({
+              where: { id: candidate.id },
+              data: {
+                status: 'CANCELLED', workflow_status: 'CANCELLED', duplicate_review_status: 'DUPLICATE_SUBMISSION',
+                duplicate_review_reason: note || `Exact PDF duplicate of mapped-vendor invoice ${canonical.invoice_number}`,
+                duplicate_reviewed_by: req.user!.id, duplicate_reviewed_at: reviewedAt, is_duplicate: true,
+                cancelled_by: req.user!.id, cancelled_at: reviewedAt,
+                cancellation_reason: `Duplicate email intake; identical PDF retained under ${canonical.vendor?.name || canonical.vendor_name_raw}`,
+              } as any,
+            });
+            await tx.invoice.update({
+              where: { id: canonical.id },
+              data: {
+                duplicate_review_status: 'RESOLVED',
+                duplicate_review_reason: note || `Duplicate email copy closed; mapped invoice ${canonical.invoice_number} retained.`,
+                duplicate_reviewed_by: req.user!.id,
+                duplicate_reviewed_at: reviewedAt,
+                is_duplicate: false,
+                ...(String(canonical.workflow_status).toUpperCase() === 'DUPLICATE_REVIEW'
+                  ? { workflow_status: 'RECEIVED' }
+                  : {}),
+              } as any,
+            });
+            if (candidate.exceptions.length) {
+              await tx.exception.updateMany({
+                where: { invoice_id: candidate.id, reason: 'DUPLICATE_INVOICE', status: 'PENDING' },
+                data: { status: 'RESOLVED', resolved_by: req.user!.id, resolved_at: reviewedAt, resolution_notes: note || 'Duplicate copy closed; mapped-vendor record retained.' },
+              });
+            }
+            await tx.exception.updateMany({
+              where: { invoice_id: canonical.id, reason: 'DUPLICATE_INVOICE', status: 'PENDING' },
+              data: { status: 'RESOLVED', resolved_by: req.user!.id, resolved_at: reviewedAt, resolution_notes: note || 'Identical UNKNOWN VENDOR copy closed; mapped-vendor invoice retained.' },
+            });
+            await tx.auditLog.create({
+              data: { invoice_id: candidate.id, performed_by: req.user!.id, action: 'UNKNOWN_VENDOR_COPY_MARKED_DUPLICATE', note: note || 'Identical PDF duplicate closed; mapped-vendor invoice retained.', metadata: { retained_invoice_id: canonical.id, duplicate_review_id: candidateReview.id, identical_pdf_hash: true } },
+            });
+            await tx.auditLog.create({
+              data: { invoice_id: canonical.id, performed_by: req.user!.id, action: 'DUPLICATE_COPY_CLOSED', note: `Duplicate email copy ${candidate.invoice_number} closed; canonical invoice retained.`, metadata: { duplicate_invoice_id: candidate.id, duplicate_review_id: candidateReview.id } },
+            });
+          });
+          const updatedCandidate = await prisma.invoice.findUnique({ where: { id: candidate.id }, include: invoiceInclude });
+          res.json(updatedCandidate);
+          return;
+        }
+      }
+    }
     const latestReview = await prisma.duplicateRevisionReview.findFirst({ where: { invoice_id: req.params.id, status: 'PENDING' }, orderBy: { created_at: 'desc' } });
     if (latestReview) {
       const classification = resolution === 'MARK_DUPLICATE'

@@ -321,6 +321,9 @@ export default function Dashboard({ mode = 'dashboard' }: { mode?: 'dashboard' |
   const [finalizingCancellation, setFinalizingCancellation] = useState(false);
   const [showEditModal, setShowEditModal] = useState(false);
   const [editFormData, setEditFormData] = useState<any>({});
+  const [vendorPickerOpen, setVendorPickerOpen] = useState(false);
+  const [vendorPickerSearch, setVendorPickerSearch] = useState('');
+  const [vendorPickerActiveIndex, setVendorPickerActiveIndex] = useState(0);
   const [savingEdit, setSavingEdit] = useState(false);
   const [posting, setPosting] = useState(false);
   const [showAliasModal, setShowAliasModal] = useState(false);
@@ -1188,6 +1191,9 @@ export default function Dashboard({ mode = 'dashboard' }: { mode?: 'dashboard' |
       'Bank Details': canEditAll || !canEditBank,
       'Shipping & Dates': true,
     });
+    setVendorPickerOpen(false);
+    setVendorPickerSearch('');
+    setVendorPickerActiveIndex(0);
     setShowEditModal(true);
   };
 
@@ -5118,7 +5124,111 @@ ${dataRows}
                             {label}{required && <span style={{ color: 'var(--accent-red)' }}> *</span>}
                           </label>
                           {dueDateChangeLocked && <p className="text-[11px] mb-1" style={{ color: 'var(--accent-amber)' }}>Use “Request due-date change” after saving/closing this form.</p>}
-                          {type === 'select' ? (
+                          {field === 'vendor_id' ? (() => {
+                            const selectedVendor = vendorList.find((vendor) => vendor.id === editFormData.vendor_id);
+                            const visibleVendors = vendorList
+                              .filter((vendor) => vendor.name.toLocaleLowerCase().includes(vendorPickerSearch.trim().toLocaleLowerCase()))
+                              .slice(0, 100);
+                            const chooseVendor = (vendorId: string) => {
+                              const vendor = vendorList.find((item) => item.id === vendorId);
+                              setEditFormData({
+                                ...editFormData,
+                                vendor_id: vendorId,
+                                vendor_name_raw: vendor?.name || editFormData.vendor_name_raw,
+                                new_vendor_name: '',
+                              });
+                              setVendorPickerSearch('');
+                              setVendorPickerOpen(false);
+                              setVendorPickerActiveIndex(0);
+                            };
+                            return (
+                              <div className="relative">
+                                <div className="relative">
+                                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2" style={{ color: 'var(--text-muted)' }} />
+                                  <input
+                                    type="text"
+                                    role="combobox"
+                                    aria-label="Search and select vendor"
+                                    aria-expanded={vendorPickerOpen}
+                                    aria-controls="edit-vendor-options"
+                                    aria-autocomplete="list"
+                                    autoComplete="off"
+                                    value={vendorPickerOpen ? vendorPickerSearch : (selectedVendor?.name || editFormData.vendor_name_raw || '')}
+                                    placeholder="Search vendors…"
+                                    disabled={fieldIsReadOnly}
+                                    readOnly={fieldIsReadOnly}
+                                    onFocus={() => {
+                                      if (!fieldIsReadOnly) {
+                                        setVendorPickerSearch('');
+                                        setVendorPickerActiveIndex(0);
+                                        setVendorPickerOpen(true);
+                                      }
+                                    }}
+                                    onChange={(event) => {
+                                      setVendorPickerSearch(event.target.value);
+                                      setVendorPickerActiveIndex(0);
+                                      setVendorPickerOpen(true);
+                                    }}
+                                    onKeyDown={(event) => {
+                                      if (event.key === 'ArrowDown') {
+                                        event.preventDefault();
+                                        if (!vendorPickerOpen) {
+                                          setVendorPickerOpen(true);
+                                          setVendorPickerActiveIndex(0);
+                                        } else if (visibleVendors.length > 0) {
+                                          setVendorPickerActiveIndex((index) => Math.min(index + 1, visibleVendors.length - 1));
+                                        }
+                                      } else if (event.key === 'ArrowUp') {
+                                        event.preventDefault();
+                                        setVendorPickerActiveIndex((index) => Math.max(index - 1, 0));
+                                      } else if (event.key === 'Enter' && vendorPickerOpen && visibleVendors.length > 0) {
+                                        event.preventDefault();
+                                        chooseVendor(visibleVendors[Math.min(vendorPickerActiveIndex, visibleVendors.length - 1)].id);
+                                      } else if (event.key === 'Escape') {
+                                        setVendorPickerOpen(false);
+                                        setVendorPickerSearch('');
+                                      }
+                                    }}
+                                    className="w-full rounded-xl py-2 pl-9 pr-3 text-sm focus:outline-none"
+                                    style={{
+                                      background: fieldIsReadOnly ? 'var(--bg-base)' : 'var(--bg-elevated)',
+                                      border: '1px solid var(--border-color)',
+                                      color: fieldIsReadOnly ? 'var(--text-muted)' : 'var(--text-primary)',
+                                      cursor: fieldIsReadOnly ? 'not-allowed' : 'text',
+                                      opacity: fieldIsReadOnly ? 0.7 : 1,
+                                    }}
+                                  />
+                                </div>
+                                {vendorPickerOpen && !fieldIsReadOnly && (
+                                  <>
+                                    <button type="button" aria-label="Close vendor search" className="fixed inset-0 z-40 cursor-default" onClick={() => setVendorPickerOpen(false)} />
+                                    <div id="edit-vendor-options" role="listbox" aria-label="Vendors" className="absolute left-0 right-0 top-full z-50 mt-1 max-h-56 overflow-y-auto rounded-xl py-1 shadow-xl" style={{ background: 'var(--bg-card)', border: '1px solid var(--border-color)' }}>
+                                      {visibleVendors.length > 0 ? visibleVendors.map((vendor, index) => (
+                                        <button
+                                          type="button"
+                                          role="option"
+                                          aria-selected={editFormData.vendor_id === vendor.id}
+                                          key={vendor.id}
+                                          onMouseEnter={() => setVendorPickerActiveIndex(index)}
+                                          onClick={() => chooseVendor(vendor.id)}
+                                          className="w-full px-3 py-2 text-left text-sm transition-colors"
+                                          style={{
+                                            background: index === vendorPickerActiveIndex ? 'var(--bg-card-hover)' : 'transparent',
+                                            color: 'var(--text-primary)',
+                                          }}
+                                        >
+                                          {vendor.name}
+                                        </button>
+                                      )) : (
+                                        <p className="px-3 py-2 text-sm" style={{ color: 'var(--text-muted)' }}>No vendors match “{vendorPickerSearch}”.</p>
+                                      )}
+                                      {visibleVendors.length === 100 && <p className="px-3 py-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>Type more to narrow the list.</p>}
+                                    </div>
+                                  </>
+                                )}
+                              </div>
+                            );
+                          })() : type === 'select' ? (
                             <select
                               value={editFormData[field] || ''}
                               onChange={(e) => {

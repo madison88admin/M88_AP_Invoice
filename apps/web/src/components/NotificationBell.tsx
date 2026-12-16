@@ -1,9 +1,11 @@
 import { useState, useEffect, useRef } from 'react';
 import { Bell, CheckCircle, AlertTriangle, XCircle, X } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
 import { notificationApi } from '../lib/api';
 import { useToast } from '../contexts/ToastContext';
 
 export default function NotificationBell() {
+  const navigate = useNavigate();
   const [showNotifications, setShowNotifications] = useState(false);
   const [notifications, setNotifications] = useState<any[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
@@ -37,7 +39,9 @@ export default function NotificationBell() {
               type: typeMap[n.type] || 'info',
               action: n.invoice_number ? {
                 label: 'View invoice',
-                onClick: () => window.open(`/repository?invoiceId=${n.invoice_id}`, '_self'),
+                onClick: () => {
+                  if (n.invoice_id) navigate(`/repository?invoiceId=${encodeURIComponent(n.invoice_id)}`);
+                },
               } : undefined,
             });
           }
@@ -77,6 +81,14 @@ export default function NotificationBell() {
       setUnreadCount(prev => Math.max(0, prev - 1));
     } catch {
       // silent fail
+    }
+  };
+
+  const handleNotificationClick = (notification: any) => {
+    if (!notification.is_read) void handleMarkRead(notification.id);
+    setShowNotifications(false);
+    if (notification.invoice_id) {
+      navigate(`/repository?invoiceId=${encodeURIComponent(notification.invoice_id)}`);
     }
   };
 
@@ -148,8 +160,14 @@ export default function NotificationBell() {
                     return `${days}d ago`;
                   })();
                   return (
-                    <div key={n.id} className="p-4 cursor-pointer transition-colors" style={{ borderBottom: '1px solid var(--border-subtle)', background: n.is_read ? 'transparent' : 'color-mix(in srgb, var(--accent-blue) 4%, transparent)' }}
-                      onClick={() => { if (!n.is_read) handleMarkRead(n.id); }}
+                    <div key={n.id} role={n.invoice_id ? 'button' : undefined} tabIndex={n.invoice_id ? 0 : undefined} className={`p-4 transition-colors ${n.invoice_id ? 'cursor-pointer' : ''}`} style={{ borderBottom: '1px solid var(--border-subtle)', background: n.is_read ? 'transparent' : 'color-mix(in srgb, var(--accent-blue) 4%, transparent)' }}
+                      onClick={() => handleNotificationClick(n)}
+                      onKeyDown={(event) => {
+                        if (n.invoice_id && (event.key === 'Enter' || event.key === ' ')) {
+                          event.preventDefault();
+                          handleNotificationClick(n);
+                        }
+                      }}
                       onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--bg-card-hover)'; }}
                       onMouseLeave={(e) => { e.currentTarget.style.background = n.is_read ? 'transparent' : 'color-mix(in srgb, var(--accent-blue) 4%, transparent)'; }}>
                       <div className="flex items-start gap-3">

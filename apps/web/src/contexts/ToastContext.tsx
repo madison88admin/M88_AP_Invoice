@@ -86,7 +86,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     <ToastContext.Provider value={{ showToast, toast: { add: addToast, close: dismissToast } }}>
       {children}
       {toasts.length > 0 && (
-        <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]" role="presentation">
+        <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]" role="presentation" onClick={() => dismissToast(toasts[0].id)}>
         {toasts.slice(0, 1).map(toast => {
           const Icon = iconMap[toast.type];
           const color = colorMap[toast.type];
@@ -96,6 +96,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               role="alertdialog"
               aria-modal="true"
               aria-labelledby={`notification-title-${toast.id}`}
+              onClick={(event) => event.stopPropagation()}
               className="w-full max-w-md rounded-2xl border shadow-2xl animate-modal-in flex items-start gap-3 p-5"
               style={{
                 background: 'var(--bg-card)',

@@ -181,8 +181,15 @@ async function createReviewInvoiceRecord(input: {
     const invoiceType = (Object.values(InvoiceType) as string[]).includes(rawType)
       ? rawType as InvoiceType
       : InvoiceType.INVOICE;
-    const invoiceNumber = String(metadata.invoice_number || '').trim()
-      || `REVIEW-${String(input.intakeId).slice(-16)}`;
+    const invoiceNumber = String(metadata.invoice_number || '').trim();
+    // A synthetic REVIEW-* value is an intake case identifier, not an invoice
+    // number. Keep attachments without a usable invoice number in Intake Review
+    // so they remain discoverable by filename/intake ID without polluting the
+    // Invoice Repository or appearing to be payable invoices.
+    if (!invoiceNumber || /^REVIEW(?:[-_ ]|$)/i.test(invoiceNumber)) {
+      logger.warn(`[EmailIntakeMonitor] Invoice number unavailable; kept in Intake Review only (intake ${input.intakeId})`);
+      return null;
+    }
     const vendorName = String(metadata.vendor_name || metadata.vendor_name_raw || '').trim()
       || 'UNKNOWN VENDOR';
     const parsedAmount = Number(metadata.amount ?? metadata.total_amount);

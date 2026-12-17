@@ -118,11 +118,24 @@ describe('email intake monitoring', () => {
 
   it('still materializes an actual invoice with incomplete extraction', async () => {
     await recordEmailIntakeEvent({ source: 'GRAPH', stage: 'REVIEW_REQUIRED',
-      metadata: { invoice_type: 'INVOICE', storage_path: '/incoming/invoice.pdf', attachment_file_hash: 'a'.repeat(64) } });
+      metadata: { invoice_type: 'INVOICE', invoice_number: 'SYNTH-INV-001', storage_path: '/incoming/invoice.pdf', attachment_file_hash: 'a'.repeat(64) } });
     expect(mocks.invoiceCreate).toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({ status: 'EXCEPTION_FLAGGED', source_document_type: 'INVOICE' }),
     }));
   });
+
+  it.each([undefined, '', 'REVIEW-f13-aee2e8431fb2'])(
+    'keeps a review candidate without a real invoice number out of the Invoice Repository (%s)', async invoiceNumber => {
+      await recordEmailIntakeEvent({ source: 'GRAPH', stage: 'REVIEW_REQUIRED', fileName: 'victoria-label.pdf',
+        metadata: {
+          invoice_type: 'INVOICE', invoice_number: invoiceNumber, vendor_name: 'PT. VICTORIA LABEL',
+          total_amount: 146.45, currency: 'USD', invoice_date: '2026-12-15',
+          storage_path: '/incoming/victoria-label.pdf', attachment_file_hash: 'c'.repeat(64),
+        } });
+      expect(mocks.reviewUpsert).toHaveBeenCalled();
+      expect(mocks.createOnce).not.toHaveBeenCalled();
+      expect(mocks.eventUpdate).not.toHaveBeenCalled();
+    });
 
   it('materializes a strong-evidence UNKNOWN invoice as an INVOICE exception row', async () => {
     await recordEmailIntakeEvent({ source: 'POWER_AUTOMATE', stage: 'REVIEW_REQUIRED', fileName: 'Invoice - IA00512138.pdf',
@@ -155,7 +168,7 @@ describe('email intake monitoring', () => {
   it('reuses an existing invoice across different review intake IDs for the same PDF', async () => {
     mocks.createOnce.mockResolvedValue({ invoice: { id: 'existing-invoice' }, created: false });
     await recordEmailIntakeEvent({ source: 'GRAPH', stage: 'REVIEW_REQUIRED', messageId: 'another-message',
-      metadata: { invoice_type: 'INVOICE', storage_path: '/another-copy.pdf', attachment_file_hash: 'a'.repeat(64) } });
+      metadata: { invoice_type: 'INVOICE', invoice_number: 'SYNTH-INV-002', storage_path: '/another-copy.pdf', attachment_file_hash: 'a'.repeat(64) } });
     expect(mocks.invoiceCreate).not.toHaveBeenCalled();
     expect(mocks.eventUpdate).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ invoice_id: 'existing-invoice' }) }));
   });

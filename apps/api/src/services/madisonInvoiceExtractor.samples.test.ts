@@ -241,4 +241,15 @@ describe('Amount extraction sample', () => {
     expect(result.amount).toBe(8880);
     expect(result.currency).toBe('USD');
   });
+
+  it('uses the Total USD amount instead of an adjacent exchange rate', () => {
+    const text = `PT. VICTORIA LABEL\nInvoice No: SI26121375\nTotal IDR: 2,695,705.15\nTotal USD 146.45 (Rate 18,407.0000)`;
+    const result = extractAmount(text);
+    expect(result.amount).toBe(146.45);
+    expect(result.currency).toBe('USD');
+    expect(result.amount_candidates_trace).toContainEqual(expect.objectContaining({
+      value: 146.45,
+      reason: 'Explicit TOTAL USD label (FX-rate safe)',
+    }));
+  });
 });

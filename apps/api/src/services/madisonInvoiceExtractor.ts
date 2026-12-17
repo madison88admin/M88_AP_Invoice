@@ -1068,6 +1068,38 @@ export function extractAmount(text: string): {
     }
   }
 
+  // Prefer the amount explicitly attached to a settlement-currency total.
+  // Some invoices print the FX rate beside it, e.g. `Total USD 146.45 (Rate
+  // 18,407.0000)`. The generic TOTAL-line heuristic above chooses the largest
+  // number on that line, which incorrectly treats the rate as the payable.
+  const normalizedTotalText = text.replace(/[\t ]+/g, ' ');
+  // Prefer an explicitly stated USD settlement total when the same document
+  // also prints its local-currency total (common on export invoices).
+  const explicitCurrencyTotal = /\bTOTAL\s+(USD)\b/i.exec(normalizedTotalText)
+    || /\bTOTAL\s+(HKD|IDR|EUR|PHP|JPY|GBP)\b/i.exec(normalizedTotalText);
+  if (explicitCurrencyTotal) {
+    const valueStart = explicitCurrencyTotal.index + explicitCurrencyTotal[0].length;
+    const valueWindow = normalizedTotalText.slice(valueStart, valueStart + 140)
+      .split(/\b(?:SUBTOTAL|TAX|VAT|DISCOUNT|PAYMENT\s+TERMS|INVOICE\s+DATE)\b/i, 1)[0];
+    const values = [...valueWindow.matchAll(/\b([0-9][0-9,]*\.\d{2,4})\b/g)];
+    const payableValue = values.find(candidate => {
+      const preceding = valueWindow.slice(0, candidate.index).toUpperCase();
+      return !/(?:EXCHANGE\s*)?RATE\s*[:=]?\s*$/.test(preceding)
+        && !/\b(?:FX|EXCHANGE)\s+RATE\b/.test(preceding);
+    });
+    if (payableValue) {
+      const explicitAmount = parseFloat(payableValue[1].replace(/,/g, ''));
+      if (Number.isFinite(explicitAmount) && explicitAmount > 0 && explicitAmount < 10000000) {
+        amount = explicitAmount;
+        currency = explicitCurrencyTotal[1].toUpperCase();
+        confidence = 0.98;
+        amount_candidates.push(explicitAmount);
+        amountCandidatesForTrace.push({ value: explicitAmount, score: 100, reason: `Explicit TOTAL ${currency} label (FX-rate safe)` });
+        console.log('[extractAmount] Preferred explicit settlement-currency total:', amount, currency);
+      }
+    }
+  }
+
   // Remove duplicates from candidates
   const uniqueCandidates = Array.from(new Set(amount_candidates));
   console.log('[extractAmount] Amount candidates:', uniqueCandidates);

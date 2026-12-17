@@ -381,23 +381,61 @@ export default function ApprovalInbox() {
 
   const handleApproveAndNext = async () => {
     if (!selectedInvoice || !user) return;
-    const currentIndex = orderedPendingApprovals.findIndex((invoice) => invoice.id === selectedInvoice.id);
-    const nextInvoice = currentIndex >= 0 ? orderedPendingApprovals[currentIndex + 1] : undefined;
     try {
       setApproving(true);
       await approveInvoice(selectedInvoice.id, user.name);
       showToast('Invoice approved successfully', 'success');
-      if (nextInvoice) {
-        setSelectedInvoice(nextInvoice);
-        setShowSystemInvoiceSideBySide(true);
-        setShowPdfModal(true);
-        setQueueRefreshToken((value) => value + 1);
-      } else {
+
+      // Refresh the current server page after approval before selecting the
+      // next item. This avoids reopening a stale row or skipping an invoice
+      // when the queue changes while the reviewer is working.
+      try {
+        const query = {
+          limit: itemsPerPage,
+          offset: (currentPage - 1) * itemsPerPage,
+          search: debouncedSearchQuery.trim() || undefined,
+          filter: approvalFilter,
+          sort: approvalOrder,
+          meta: true,
+        } as const;
+        let response = await approvalApi.getPending(query);
+        let payload = response.data || {};
+        let nextItems = Array.isArray(payload.items) ? payload.items : Array.isArray(payload) ? payload : [];
+        let nextPage = currentPage;
+
+        // If approval removed the last row on this page, step back one page.
+        if (nextItems.length === 0 && currentPage > 1) {
+          nextPage = currentPage - 1;
+          response = await approvalApi.getPending({ ...query, offset: (nextPage - 1) * itemsPerPage });
+          payload = response.data || {};
+          nextItems = Array.isArray(payload.items) ? payload.items : Array.isArray(payload) ? payload : [];
+          setCurrentPage(nextPage);
+        }
+
+        const refreshedItems = nextItems.map(apiInvoiceToMock).filter((invoice: MockInvoice) => invoice.id !== selectedInvoice.id);
+        setServerQueue(refreshedItems);
+        setServerQueueTotal(typeof payload.total === 'number' ? payload.total : refreshedItems.length);
+        const nextInvoice = refreshedItems[0];
+
+        if (nextInvoice) {
+          setSelectedInvoice(nextInvoice);
+          setShowSystemInvoiceSideBySide(true);
+          setShowPdfModal(true);
+        } else {
+          setSelectedInvoice(null);
+          setShowPdfModal(false);
+          setShowSystemInvoiceSideBySide(false);
+        }
+      } catch (refreshError) {
+        // Approval is already committed. Do not describe the action as failed
+        // just because the follow-up queue read was temporarily unavailable.
+        console.error('Approved invoice, but failed to refresh the next queue item:', refreshError);
         setSelectedInvoice(null);
         setShowPdfModal(false);
         setShowSystemInvoiceSideBySide(false);
-        setQueueRefreshToken((value) => value + 1);
+        showToast('Invoice approved. Refresh the queue to continue.', 'error');
       }
+      setQueueRefreshToken((value) => value + 1);
     } catch (error: any) {
       console.error('Failed to approve invoice:', error);
       const msg = error?.response?.data?.error?.message || error?.response?.data?.message || 'Failed to approve invoice';

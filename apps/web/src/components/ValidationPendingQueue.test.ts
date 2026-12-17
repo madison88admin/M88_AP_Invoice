@@ -42,6 +42,29 @@ describe('ValidationPendingQueue', () => {
     expect(rows[0].invoice_number).toBe('INV-001');
   });
 
+  it('filters the queue to open issues, urgent invoices, and due-soon invoices', () => {
+    const rows = [
+      invoice({ id: 'issue', exceptions: [{ status: 'OPEN' }] }),
+      invoice({ id: 'urgent', is_urgent: true }),
+      invoice({ id: 'due', due_date: '2026-10-05T00:00:00.000Z' }),
+      invoice({ id: 'normal', due_date: '2026-12-01T00:00:00.000Z' }),
+    ];
+
+    expect(getValidationPendingInvoices(rows, '', 'issues').map((row) => row.id)).toEqual(['issue']);
+    expect(getValidationPendingInvoices(rows, '', 'urgent').map((row) => row.id)).toEqual(['urgent']);
+    expect(getValidationPendingInvoices(rows, '', 'due_soon', 'oldest', new Date('2026-10-01T00:00:00.000Z').getTime()).map((row) => row.id)).toEqual(['due']);
+  });
+
+  it('supports latest-first sorting while retaining deterministic oldest-first default', () => {
+    const rows = [
+      invoice({ id: 'older', invoice_received_date: '2026-09-01T00:00:00.000Z' }),
+      invoice({ id: 'newer', invoice_received_date: '2026-10-01T00:00:00.000Z' }),
+    ];
+
+    expect(getValidationPendingInvoices(rows).map((row) => row.id)).toEqual(['older', 'newer']);
+    expect(getValidationPendingInvoices(rows, '', 'all', 'newest').map((row) => row.id)).toEqual(['newer', 'older']);
+  });
+
   it('does not use OCR signatures as the assigned coordinator name', () => {
     const row = invoice({
       signatures: [{ signatory_role: 'COORDINATOR', signatory_name: 'Printed Signer', ocr_detected: true }],
